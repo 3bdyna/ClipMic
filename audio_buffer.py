@@ -60,6 +60,16 @@ class IAudioSessionControl2(IAudioSessionControl):
     ]
 
 
+class ISimpleAudioVolume(IUnknown):
+    _iid_ = GUID("{87CE5498-68D6-44E5-9215-6DA47EF883D8}")
+    _methods_ = [
+        COMMETHOD([], ctypes.HRESULT, "SetMasterVolume", (["in"], ctypes.c_float, "fLevel"), (["in"], ctypes.POINTER(GUID), "EventContext")),
+        COMMETHOD([], ctypes.HRESULT, "GetMasterVolume", (["out"], ctypes.POINTER(ctypes.c_float), "pfLevel")),
+        COMMETHOD([], ctypes.HRESULT, "SetMute", (["in"], ctypes.c_int, "bMute"), (["in"], ctypes.POINTER(GUID), "EventContext")),
+        COMMETHOD([], ctypes.HRESULT, "GetMute", (["out"], ctypes.POINTER(ctypes.c_int), "pbMute")),
+    ]
+
+
 class IAudioSessionEnumerator(IUnknown):
     _iid_ = GUID("{E2F5BB11-0570-40CA-ACDD-3AA01277DEE8}")
     _methods_ = [
@@ -490,6 +500,327 @@ def enumerate_active_audio_sessions(proc_cache: Optional[_ProcessMetaCache] = No
 def get_active_audio_sessions() -> list[str]:
     """Return deduplicated names of apps/games currently playing audio on any active render device."""
     return [s["name"] for s in enumerate_active_audio_sessions()]
+
+
+def _collect_render_audio_sessions() -> list[dict]:
+    """Collect live non-expired WASAPI render sessions across all active output endpoints.
+
+    Must be called while COM is initialized on the current thread; returned callables
+    hold COM interface references and must only be used before COM is uninitialized.
+    """
+    out: list[dict] = []
+    enum = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, IMMDeviceEnumerator, comtypes.CLSCTX_ALL)
+    # eRender = 0, DEVICE_STATE_ACTIVE = 0x00000001
+    devices = enum.EnumAudioEndpoints(0, 1)
+    dev_count = int(devices.GetCount())
+    for d_idx in range(dev_count):
+        try:
+            dev = devices.Item(d_idx)
+            try:
+                dev_id = str(dev.GetId() or f"dev:{d_idx}")
+            except Exception:
+                dev_id = f"dev:{d_idx}"
+            mgr_ptr = dev.Activate(ctypes.byref(IID_IAudioSessionManager2), comtypes.CLSCTX_ALL, None)
+            mgr = ctypes.cast(mgr_ptr, ctypes.POINTER(IAudioSessionManager2))
+            sess_enum = mgr.GetSessionEnumerator()
+            s_count = int(sess_enum.GetCount())
+        except Exception:
+            continue
+
+        for s_idx in range(s_count):
+            try:
+                ctrl = sess_enum.GetSession(s_idx)
+                # 0 = Inactive, 1 = Active, 2 = Expired. Include Active & Inactive so paused/quiet apps
+                # (e.g. Discord when nobody is talking) are muted and reliably restored too.
+                if int(ctrl.GetState()) == 2:
+                    continue
+                ctrl2 = ctrl.QueryInterface(IAudioSessionControl2)
+                vol = ctrl.QueryInterface(ISimpleAudioVolume)
+                try:
+                    pid = int(ctrl2.GetProcessId())
+                except Exception:
+                    pid = 0
+                sess_id = ""
+                try:
+                    sess_id = str(ctrl2.GetSessionInstanceIdentifier() or "")
+                except Exception:
+                    pass
+                if not sess_id:
+                    try:
+                        sess_id = str(ctrl2.GetSessionIdentifier() or "")
+                    except Exception:
+                        pass
+                if not sess_id:
+                    sess_id = f"pid:{pid}:idx:{s_idx}"
+                key = f"{dev_id}|{sess_id}"
+                out.append(
+                    {
+                        "key": key,
+                        "pid": pid,
+                        "get_mute": lambda v=vol: bool(int(v.GetMute())),
+                        "set_mute": lambda muted, v=vol: v.SetMute(1 if muted else 0, None),
+                        "get_volume": lambda v=vol: max(0.0, min(1.0, float(v.GetMasterVolume()))),
+                        "set_volume": lambda level, v=vol: v.SetMasterVolume(
+                            max(0.0, min(1.0, float(level))), None
+                        ),
+                    }
+                )
+            except Exception:
+                continue
+    return out
+
+
+class BackgroundAudioController:
+    """Manual background-app mute/duck controller using Windows WASAPI ISimpleAudioVolume.
+
+    - Skips ClipMic's own process (self_pid / os.getpid()).
+    - Includes Windows System Sounds (pid == 0).
+    - Records each touched session's baseline (was_muted=False, original_volume) by
+      (device_id | session_instance_id) so already-muted apps are never unmuted.
+    - level_percent == 0 uses true SetMute(True); 1..99 scales each app's volume
+      relatively (original_volume * level_percent / 100.0).
+    - Writes a small crash-recovery JSON while active and removes it on restore().
+    """
+
+    def __init__(
+        self,
+        *,
+        level_percent: int = 0,
+        recovery_path: Optional[Path] = None,
+        session_provider: Optional[Callable[[], list[dict]]] = None,
+        self_pid: Optional[int] = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._active: bool = False
+        self._level_percent: int = self._clamp_percent(level_percent)
+        self._recovery_path: Optional[Path] = Path(recovery_path) if recovery_path is not None else None
+        self._session_provider = session_provider
+        self._self_pid: int = int(os.getpid() if self_pid is None else self_pid)
+        # key -> {"was_muted": bool, "original_volume": float}
+        self._touched: dict[str, dict[str, object]] = {}
+
+    @staticmethod
+    def _clamp_percent(value: object) -> int:
+        try:
+            pct = int(round(float(value)))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 0
+        return max(0, min(99, pct))
+
+    @property
+    def active(self) -> bool:
+        with self._lock:
+            return self._active
+
+    @property
+    def level_percent(self) -> int:
+        with self._lock:
+            return self._level_percent
+
+    def _run_with_sessions(self, fn: Callable[[list[dict]], None]) -> None:
+        if self._session_provider is not None:
+            fn(list(self._session_provider()))
+            return
+        coinit = False
+        sessions: list[dict] = []
+        try:
+            try:
+                comtypes.CoInitialize()
+                coinit = True
+            except OSError:
+                pass
+            sessions = _collect_render_audio_sessions()
+            fn(sessions)
+        except Exception as exc:
+            _log.warning("BackgroundAudioController COM pass failed: %s", exc)
+        finally:
+            sessions.clear()
+            del sessions
+            if coinit:
+                try:
+                    comtypes.CoUninitialize()
+                except Exception:
+                    pass
+
+    def _write_recovery_file(self) -> None:
+        if self._recovery_path is None:
+            return
+        if not self._touched:
+            self._remove_recovery_file()
+            return
+        try:
+            self._recovery_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "version": 1,
+                "sessions": self._touched,
+            }
+            tmp = self._recovery_path.with_suffix(self._recovery_path.suffix + ".tmp")
+            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            os.replace(tmp, self._recovery_path)
+        except Exception as exc:
+            _log.warning("Failed to write background-mute recovery file: %s", exc)
+
+    def _remove_recovery_file(self) -> None:
+        if self._recovery_path is None:
+            return
+        try:
+            self._recovery_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _apply_level_to_session(sess: dict, original_volume: float, pct: int) -> None:
+        if pct <= 0:
+            # Full mute: mute first, and ensure volume is back at original baseline
+            # in case we switched from ducking (e.g. 15%) -> 0%.
+            sess["set_mute"](True)
+            try:
+                cur_vol = float(sess["get_volume"]())
+                if abs(cur_vol - original_volume) > 0.005:
+                    sess["set_volume"](original_volume)
+            except Exception:
+                pass
+        else:
+            # Relative ducking: lower volume BEFORE unmuting to avoid any audio pop.
+            target_vol = max(0.0, min(1.0, original_volume * (pct / 100.0)))
+            sess["set_volume"](target_vol)
+            sess["set_mute"](False)
+
+    def _apply_to_sessions_locked(self, sessions: list[dict], *, reapply_existing: bool) -> int:
+        pct = self._level_percent
+        touched_now = 0
+        for sess in sessions:
+            try:
+                pid = int(sess.get("pid", 0))
+                if pid == self._self_pid:
+                    continue
+                key = str(sess.get("key", ""))
+                if not key:
+                    continue
+                existing = self._touched.get(key)
+                if existing is not None:
+                    if reapply_existing:
+                        self._apply_level_to_session(sess, float(existing["original_volume"]), pct)
+                        touched_now += 1
+                    continue
+                # Never touch sessions that the user already muted themselves.
+                if bool(sess["get_mute"]()):
+                    continue
+                orig_vol = max(0.0, min(1.0, float(sess["get_volume"]())))
+                self._touched[key] = {
+                    "was_muted": False,
+                    "original_volume": orig_vol,
+                }
+                self._apply_level_to_session(sess, orig_vol, pct)
+                touched_now += 1
+            except Exception:
+                continue
+        return touched_now
+
+    def enable(self, level_percent: Optional[int] = None) -> bool:
+        """Activate background mute/ducking for all other audio sessions."""
+        with self._lock:
+            if level_percent is not None:
+                self._level_percent = self._clamp_percent(level_percent)
+            self._active = True
+            self._run_with_sessions(lambda sessions: self._apply_to_sessions_locked(sessions, reapply_existing=True))
+            self._write_recovery_file()
+            return self._active
+
+    def set_level_percent(self, level_percent: int) -> int:
+        """Update mute/duck percentage (0 = full mute, 1..99 = duck %). Applies live if active."""
+        with self._lock:
+            pct = self._clamp_percent(level_percent)
+            changed = pct != self._level_percent
+            self._level_percent = pct
+            if self._active and changed:
+                self._run_with_sessions(
+                    lambda sessions: self._apply_to_sessions_locked(sessions, reapply_existing=True)
+                )
+                self._write_recovery_file()
+            return pct
+
+    def refresh(self) -> int:
+        """Catch any newly created audio sessions (e.g. newly launched game/call) while active."""
+        with self._lock:
+            if not self._active:
+                return 0
+            count_box = [0]
+
+            def _do(sessions: list[dict]) -> None:
+                count_box[0] = self._apply_to_sessions_locked(sessions, reapply_existing=False)
+
+            self._run_with_sessions(_do)
+            if count_box[0] > 0:
+                self._write_recovery_file()
+            return count_box[0]
+
+    def _restore_snapshot(self, snapshot: dict[str, dict[str, object]]) -> int:
+        if not snapshot:
+            return 0
+        restored_box = [0]
+
+        def _do(sessions: list[dict]) -> None:
+            for sess in sessions:
+                try:
+                    pid = int(sess.get("pid", 0))
+                    if pid == self._self_pid:
+                        continue
+                    key = str(sess.get("key", ""))
+                    entry = snapshot.get(key)
+                    if entry is None:
+                        continue
+                    if bool(entry.get("was_muted", False)):
+                        continue
+                    orig_vol = max(0.0, min(1.0, float(entry.get("original_volume", 1.0))))
+                    sess["set_volume"](orig_vol)
+                    sess["set_mute"](False)
+                    restored_box[0] += 1
+                except Exception:
+                    continue
+
+        self._run_with_sessions(_do)
+        return restored_box[0]
+
+    def restore(self) -> int:
+        """Restore all sessions modified by this controller back to their original state. Idempotent."""
+        with self._lock:
+            snapshot = dict(self._touched)
+            was_active = self._active
+            self._active = False
+            self._touched.clear()
+            restored = 0
+            if snapshot:
+                restored = self._restore_snapshot(snapshot)
+            if was_active or snapshot:
+                self._remove_recovery_file()
+            return restored
+
+    def toggle(self, level_percent: Optional[int] = None) -> bool:
+        """Toggle background mute/ducking ON/OFF and return the new active state."""
+        with self._lock:
+            if self._active:
+                self.restore()
+                return False
+            return self.enable(level_percent)
+
+    def recover_if_needed(self) -> int:
+        """On startup, restore any sessions left muted by a previous hard crash / Task Manager kill."""
+        with self._lock:
+            if self._recovery_path is None or not self._recovery_path.is_file():
+                return 0
+            restored = 0
+            try:
+                raw = json.loads(self._recovery_path.read_text(encoding="utf-8"))
+                sessions_map = raw.get("sessions") if isinstance(raw, dict) else None
+                if isinstance(sessions_map, dict) and sessions_map:
+                    restored = self._restore_snapshot(sessions_map)
+                    _log.info("Recovered %d background audio session(s) from previous crash snapshot.", restored)
+            except Exception as exc:
+                _log.warning("Failed to process background-mute recovery file: %s", exc)
+            finally:
+                self._remove_recovery_file()
+            return restored
 
 
 def list_loopback_devices() -> list[str]:

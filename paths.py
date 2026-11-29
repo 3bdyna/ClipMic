@@ -83,6 +83,10 @@ def effects_json_path() -> Path:
     return user_data_dir() / "effects.json"
 
 
+def bg_mute_recovery_path() -> Path:
+    return user_data_dir() / "bg_mute_recovery.json"
+
+
 def clips_dir() -> Path:
     d = user_data_dir() / "clips"
     d.mkdir(parents=True, exist_ok=True)

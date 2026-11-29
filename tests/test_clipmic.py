@@ -955,5 +955,195 @@ class TestUpdaterAndReleaseGuardrails(unittest.TestCase):
             dlg.deleteLater()
 
 
+class TestBackgroundAudioMute(unittest.TestCase):
+    """Tests for manual background audio mute/ducking, crash recovery, config, and synced UI."""
+
+    @staticmethod
+    def _make_fake_session(key: str, pid: int, *, muted: bool = False, volume: float = 1.0) -> tuple[dict, dict]:
+        state = {"muted": bool(muted), "volume": float(volume)}
+        sess = {
+            "key": key,
+            "pid": pid,
+            "get_mute": lambda s=state: s["muted"],
+            "set_mute": lambda m, s=state: s.__setitem__("muted", bool(m)),
+            "get_volume": lambda s=state: s["volume"],
+            "set_volume": lambda v, s=state: s.__setitem__("volume", max(0.0, min(1.0, float(v)))),
+        }
+        return sess, state
+
+    def test_full_mute_and_restore_preserves_self_and_already_muted(self) -> None:
+        from audio_buffer import BackgroundAudioController
+
+        my_pid = 4242
+        s_self, st_self = self._make_fake_session("dev1|self", my_pid, muted=False, volume=0.9)
+        s_game, st_game = self._make_fake_session("dev1|game", 1001, muted=False, volume=0.8)
+        s_discord, st_discord = self._make_fake_session("dev2|discord", 1002, muted=False, volume=0.6)
+        s_sys, st_sys = self._make_fake_session("dev1|system", 0, muted=False, volume=0.5)
+        s_premuted, st_premuted = self._make_fake_session("dev1|spotify", 1003, muted=True, volume=0.7)
+        live = [s_self, s_game, s_discord, s_sys, s_premuted]
+
+        with tempfile.TemporaryDirectory() as td:
+            rec_path = Path(td) / "bg_mute_recovery.json"
+            ctrl = BackgroundAudioController(
+                level_percent=0,
+                recovery_path=rec_path,
+                session_provider=lambda: live,
+                self_pid=my_pid,
+            )
+            self.assertTrue(ctrl.toggle())
+            self.assertTrue(ctrl.active)
+            self.assertTrue(rec_path.is_file())
+
+            # Self untouched; game, Discord (different device), and system sounds muted; pre-muted stays muted
+            self.assertFalse(st_self["muted"])
+            self.assertTrue(st_game["muted"])
+            self.assertTrue(st_discord["muted"])
+            self.assertTrue(st_sys["muted"])
+            self.assertTrue(st_premuted["muted"])
+
+            # Restore brings back only the sessions we touched
+            self.assertFalse(ctrl.toggle())
+            self.assertFalse(ctrl.active)
+            self.assertFalse(rec_path.exists())
+            self.assertFalse(st_game["muted"])
+            self.assertAlmostEqual(st_game["volume"], 0.8, places=4)
+            self.assertFalse(st_discord["muted"])
+            self.assertAlmostEqual(st_discord["volume"], 0.6, places=4)
+            self.assertFalse(st_sys["muted"])
+            self.assertAlmostEqual(st_sys["volume"], 0.5, places=4)
+            self.assertTrue(st_premuted["muted"], "Already-muted session must never be unmuted")
+
+            # Idempotent second restore is a safe no-op
+            self.assertEqual(ctrl.restore(), 0)
+
+    def test_ducking_live_percentage_switch_and_refresh_new_app(self) -> None:
+        from audio_buffer import BackgroundAudioController
+
+        s_game, st_game = self._make_fake_session("dev1|game", 2001, muted=False, volume=0.8)
+        s_quiet, st_quiet = self._make_fake_session("dev1|quiet", 2002, muted=False, volume=0.2)
+        live = [s_game, s_quiet]
+
+        ctrl = BackgroundAudioController(
+            level_percent=10,
+            session_provider=lambda: live,
+            self_pid=9999,
+        )
+        ctrl.enable()
+        self.assertFalse(st_game["muted"])
+        self.assertAlmostEqual(st_game["volume"], 0.08, places=4)
+        self.assertAlmostEqual(st_quiet["volume"], 0.02, places=4)
+
+        # Switch live 10% -> 25% -> 0% -> 15% without compounding
+        ctrl.set_level_percent(25)
+        self.assertAlmostEqual(st_game["volume"], 0.20, places=4)
+        self.assertAlmostEqual(st_quiet["volume"], 0.05, places=4)
+
+        ctrl.set_level_percent(0)
+        self.assertTrue(st_game["muted"])
+        self.assertAlmostEqual(st_game["volume"], 0.8, places=4)
+
+        ctrl.set_level_percent(15)
+        self.assertFalse(st_game["muted"])
+        self.assertAlmostEqual(st_game["volume"], 0.12, places=4)
+
+        # Newly launched app caught by refresh()
+        s_new, st_new = self._make_fake_session("dev2|new_app", 2003, muted=False, volume=1.0)
+        live.append(s_new)
+        self.assertEqual(ctrl.refresh(), 1)
+        self.assertFalse(st_new["muted"])
+        self.assertAlmostEqual(st_new["volume"], 0.15, places=4)
+
+        # Simulate s_quiet closing before restore()
+        live.remove(s_quiet)
+        restored = ctrl.restore()
+        self.assertEqual(restored, 2)
+        self.assertFalse(st_game["muted"])
+        self.assertAlmostEqual(st_game["volume"], 0.8, places=4)
+        self.assertFalse(st_new["muted"])
+        self.assertAlmostEqual(st_new["volume"], 1.0, places=4)
+
+    def test_crash_recovery_file_restores_on_next_launch(self) -> None:
+        from audio_buffer import BackgroundAudioController
+
+        s_game, st_game = self._make_fake_session("dev1|game", 3001, muted=False, volume=0.75)
+        live = [s_game]
+
+        with tempfile.TemporaryDirectory() as td:
+            rec_path = Path(td) / "bg_mute_recovery.json"
+            # First instance enables mute and simulates abrupt crash (no restore called)
+            ctrl1 = BackgroundAudioController(
+                level_percent=0,
+                recovery_path=rec_path,
+                session_provider=lambda: live,
+                self_pid=9999,
+            )
+            ctrl1.enable()
+            self.assertTrue(st_game["muted"])
+            self.assertTrue(rec_path.is_file())
+
+            # Fresh instance on relaunch recovers and cleans up recovery file
+            ctrl2 = BackgroundAudioController(
+                level_percent=0,
+                recovery_path=rec_path,
+                session_provider=lambda: live,
+                self_pid=8888,
+            )
+            recovered = ctrl2.recover_if_needed()
+            self.assertEqual(recovered, 1)
+            self.assertFalse(st_game["muted"])
+            self.assertAlmostEqual(st_game["volume"], 0.75, places=4)
+            self.assertFalse(rec_path.exists())
+
+    def test_config_clamp_and_synced_ui_controls(self) -> None:
+        from PySide6.QtWidgets import QApplication
+        from audio_buffer import BackgroundAudioController
+        import ui
+
+        self.assertEqual(hotkeys.clamp_bg_mute_percent(-10), 0)
+        self.assertEqual(hotkeys.clamp_bg_mute_percent(0), 0)
+        self.assertEqual(hotkeys.clamp_bg_mute_percent(15), 15)
+        self.assertEqual(hotkeys.clamp_bg_mute_percent(150), 99)
+        self.assertEqual(hotkeys.clamp_bg_mute_percent("bad"), 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            cfg = dict(hotkeys.DEFAULT_CONFIG)
+            cfg["bg_mute_percent"] = 12
+            hotkeys.save_config(cfg, path=cfg_path)
+            loaded = hotkeys.load_config(path=cfg_path)
+            self.assertEqual(loaded["bg_mute_percent"], 12)
+
+        _app = QApplication.instance() or QApplication([])
+        s_game, st_game = self._make_fake_session("dev1|game", 4001, muted=False, volume=1.0)
+        ctrl = BackgroundAudioController(level_percent=0, session_provider=lambda: [s_game], self_pid=9999)
+        saved_pcts: list[int] = []
+        bridge = ui.BgMuteBridge(ctrl, on_percent_changed=saved_pcts.append)
+        c1 = ui.BgMuteControl(bridge)
+        c2 = ui.BgMuteControl(bridge)
+        try:
+            c1._toggle_btn.click()
+            self.assertTrue(ctrl.active)
+            self.assertTrue(st_game["muted"])
+            self.assertEqual(c1._toggle_btn.objectName(), "Danger")
+            self.assertEqual(c2._toggle_btn.objectName(), "Danger")
+
+            bridge.set_level_percent(10)
+            self.assertEqual(saved_pcts, [10])
+            self.assertFalse(st_game["muted"])
+            self.assertAlmostEqual(st_game["volume"], 0.10, places=4)
+            self.assertIn("10%", c1._level_btn.text())
+            self.assertIn("10%", c2._level_btn.text())
+
+            bridge.restore()
+            self.assertFalse(ctrl.active)
+            self.assertFalse(st_game["muted"])
+            self.assertAlmostEqual(st_game["volume"], 1.0, places=4)
+            self.assertEqual(c1._toggle_btn.objectName(), "")
+            self.assertEqual(c2._toggle_btn.objectName(), "")
+        finally:
+            c1.deleteLater()
+            c2.deleteLater()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

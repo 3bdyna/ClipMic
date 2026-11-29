@@ -37,6 +37,7 @@ DEFAULT_CONFIG = {
     "loopback_device": None,
     "minimize_to_tray": True,
     "buffer_seconds": DEFAULT_BUFFER_SECONDS,
+    "bg_mute_percent": 0,
     "language": "en",
 }
 
@@ -68,6 +69,15 @@ def clamp_fast_clip_seconds(val: object) -> int:
     except (TypeError, ValueError):
         return DEFAULT_FAST_CLIP_SECONDS
     return max(MIN_FAST_CLIP_SECONDS, min(MAX_FAST_CLIP_SECONDS, secs))
+
+
+def clamp_bg_mute_percent(val: object) -> int:
+    """Validate and clamp background mute/duck level to [0, 99] percent (0 = full mute)."""
+    try:
+        pct = int(round(float(val)))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(99, pct))
 
 # Win32 RegisterHotKey constants
 MOD_ALT = 0x0001
@@ -176,6 +186,7 @@ def load_config(path: Optional[Path] = None) -> dict:
         cfg["fast_clip_hotkey"] = DEFAULT_CONFIG["fast_clip_hotkey"]
     if not isinstance(cfg.get("fast_clip_effect"), str) or not cfg["fast_clip_effect"].strip():
         cfg["fast_clip_effect"] = "normal"
+    cfg["bg_mute_percent"] = clamp_bg_mute_percent(cfg.get("bg_mute_percent", 0))
     cfg["language"] = normalize_language(cfg.get("language", "en"))
     return cfg
 
@@ -191,6 +202,7 @@ def save_config(cfg: dict, path: Optional[Path] = None) -> None:
         out["fast_clip_hotkey"] = DEFAULT_CONFIG["fast_clip_hotkey"]
     if not isinstance(out.get("fast_clip_effect"), str) or not out["fast_clip_effect"].strip():
         out["fast_clip_effect"] = "normal"
+    out["bg_mute_percent"] = clamp_bg_mute_percent(out.get("bg_mute_percent", 0))
     out["language"] = normalize_language(out.get("language", "en"))
     _atomic_write_text(target, json.dumps(out, indent=2))
 

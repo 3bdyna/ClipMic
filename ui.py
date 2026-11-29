@@ -41,11 +41,13 @@ from PySide6.QtWidgets import (
     QStyle,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
 import paths
 import updater
 from audio_buffer import (
+    BackgroundAudioController,
     CaptureSnapshot,
     ChannelClip,
     delete_snapshot_bundle,
@@ -89,6 +91,7 @@ from hotkeys import (
     MIN_BUFFER_SECONDS,
     MIN_FAST_CLIP_SECONDS,
     ClipEntry,
+    clamp_bg_mute_percent,
     clamp_buffer_seconds,
     clamp_fast_clip_seconds,
     parse_hotkey,
@@ -137,6 +140,11 @@ _SVG_PATHS: dict[str, str] = {
         '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>'
         '<path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>'
         '<path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>'
+    ),
+    "speaker_mute": (
+        '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>'
+        '<line x1="23" y1="9" x2="17" y2="15"/>'
+        '<line x1="17" y1="9" x2="23" y2="15"/>'
     ),
     "mic": (
         '<path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>'
@@ -1359,6 +1367,162 @@ def _describe_effect(effect: dict) -> str:
     return " • ".join(parts) if parts else t("fx.desc_neutral")
 
 
+class BgMuteBridge(QObject):
+    """Qt signal bridge around BackgroundAudioController so all open windows stay in sync."""
+
+    state_changed = Signal(bool, int)
+
+    def __init__(
+        self,
+        controller: BackgroundAudioController,
+        *,
+        on_percent_changed: Optional[Callable[[int], None]] = None,
+        parent: Optional[QObject] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._controller = controller
+        self._on_percent_changed = on_percent_changed
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setInterval(1500)
+        self._refresh_timer.timeout.connect(self._on_refresh_tick)
+
+    @property
+    def active(self) -> bool:
+        return self._controller.active
+
+    @property
+    def level_percent(self) -> int:
+        return self._controller.level_percent
+
+    def toggle(self) -> bool:
+        active = self._controller.toggle()
+        self._sync_timer()
+        self.state_changed.emit(active, self._controller.level_percent)
+        return active
+
+    def set_level_percent(self, pct: int) -> int:
+        clamped = self._controller.set_level_percent(pct)
+        if self._on_percent_changed is not None:
+            try:
+                self._on_percent_changed(clamped)
+            except Exception:
+                pass
+        self.state_changed.emit(self._controller.active, clamped)
+        return clamped
+
+    def restore(self) -> None:
+        was_active = self._controller.active
+        self._refresh_timer.stop()
+        self._controller.restore()
+        if was_active:
+            self.state_changed.emit(False, self._controller.level_percent)
+
+    def _sync_timer(self) -> None:
+        if self._controller.active:
+            if not self._refresh_timer.isActive():
+                self._refresh_timer.start()
+        else:
+            self._refresh_timer.stop()
+
+    def _on_refresh_tick(self) -> None:
+        if not self._controller.active:
+            self._refresh_timer.stop()
+            return
+        self._controller.refresh()
+
+
+class BgMuteControl(QWidget):
+    """Compact synced toggle + level-percentage picker for muting/ducking background apps."""
+
+    _PRESETS: tuple[int, ...] = (0, 5, 10, 15, 25)
+
+    def __init__(self, bridge: BgMuteBridge, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._bridge = bridge
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
+
+        self._toggle_btn = QPushButton()
+        self._toggle_btn.setIconSize(QSize(13, 13))
+        self._toggle_btn.clicked.connect(self._on_toggle)
+
+        self._level_btn = QPushButton()
+        self._level_btn.setFixedWidth(48)
+        self._level_btn.setStyleSheet(
+            f"font-family: {_MONO_FONT}; font-size: 11px; font-weight: 700; padding: 5px 4px;"
+        )
+        self._level_btn.clicked.connect(self._open_level_menu)
+
+        lay.addWidget(self._toggle_btn)
+        lay.addWidget(self._level_btn)
+
+        self._bridge.state_changed.connect(self._sync_ui)
+        self._sync_ui(self._bridge.active, self._bridge.level_percent)
+
+    def _on_toggle(self) -> None:
+        self._bridge.toggle()
+
+    def _open_level_menu(self) -> None:
+        menu = QMenu(self)
+        menu.setStyleSheet(DARK_QSS)
+        cur_pct = self._bridge.level_percent
+
+        for pct in self._PRESETS:
+            label = t("bg_mute.preset_full_mute") if pct == 0 else t("bg_mute.preset_duck", pct=pct)
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(cur_pct == pct)
+            act.triggered.connect(lambda _checked=False, p=pct: self._bridge.set_level_percent(p))
+
+        menu.addSeparator()
+
+        custom_row = QWidget(menu)
+        row_lay = QHBoxLayout(custom_row)
+        row_lay.setContentsMargins(10, 6, 10, 6)
+        row_lay.setSpacing(6)
+        lbl = QLabel(t("bg_mute.custom_label"))
+        lbl.setStyleSheet("color: #b4b9c2; font-size: 11px; font-weight: 600;")
+        spin = QSpinBox(custom_row)
+        spin.setRange(0, 99)
+        spin.setSuffix("%")
+        spin.setValue(cur_pct)
+        spin.setFixedWidth(68)
+        spin.valueChanged.connect(self._bridge.set_level_percent)
+        row_lay.addWidget(lbl)
+        row_lay.addWidget(spin)
+
+        custom_act = QWidgetAction(menu)
+        custom_act.setDefaultWidget(custom_row)
+        menu.addAction(custom_act)
+
+        pos = self._level_btn.mapToGlobal(self._level_btn.rect().bottomLeft())
+        menu.exec(pos)
+
+    def _sync_ui(self, active: bool, pct: int) -> None:
+        if active:
+            self._toggle_btn.setObjectName("Danger")
+            self._toggle_btn.setIcon(_svg_icon("speaker_mute", "#f28c8c", 13))
+            if pct <= 0:
+                self._toggle_btn.setText(t("bg_mute.btn_active_mute"))
+            else:
+                self._toggle_btn.setText(t("bg_mute.btn_active_duck", pct=pct))
+            self._toggle_btn.setToolTip(t("bg_mute.tooltip_active"))
+        else:
+            self._toggle_btn.setObjectName("")
+            self._toggle_btn.setIcon(_svg_icon("speaker_mute", "#b4b9c2", 13))
+            self._toggle_btn.setText(t("bg_mute.btn_off"))
+            self._toggle_btn.setToolTip(t("bg_mute.tooltip_off"))
+        self._toggle_btn.style().unpolish(self._toggle_btn)
+        self._toggle_btn.style().polish(self._toggle_btn)
+        self._level_btn.setText(ltr(f"{pct}%"))
+        self._level_btn.setToolTip(t("bg_mute.level_tooltip"))
+
+    def retranslate_ui(self) -> None:
+        self._sync_ui(self._bridge.active, self._bridge.level_percent)
+
+
 class EffectBuilderDialog(QDialog):
     """Visual slider/toggle Effect Builder with live clip preview."""
 
@@ -1386,11 +1550,13 @@ class EffectBuilderDialog(QDialog):
         preview_range: tuple[float, Optional[float]] = (0.0, None),
         effect: Optional[dict] = None,
         duplicate: bool = False,
+        bg_mute_bridge: Optional[BgMuteBridge] = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self._injector = injector
         self._get_volumes = get_volumes
+        self._bg_mute_bridge = bg_mute_bridge
         self._preview_wav = preview_wav if (preview_wav and preview_wav.is_file()) else None
         self._preview_range = preview_range
         self._editing_id: Optional[str] = None
@@ -1606,6 +1772,9 @@ class EffectBuilderDialog(QDialog):
 
         btn_row.addWidget(self._preview_btn)
         btn_row.addWidget(self._stop_btn)
+        if self._bg_mute_bridge is not None:
+            self._bg_mute_ctrl = BgMuteControl(self._bg_mute_bridge, self)
+            btn_row.addWidget(self._bg_mute_ctrl)
         btn_row.addWidget(self._reset_btn)
         btn_row.addStretch()
         btn_row.addWidget(cancel_btn)
@@ -1805,11 +1974,13 @@ class ManageEffectsDialog(QDialog):
         *,
         preview_wav: Optional[Path] = None,
         preview_range: tuple[float, Optional[float]] = (0.0, None),
+        bg_mute_bridge: Optional[BgMuteBridge] = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self._injector = injector
         self._get_volumes = get_volumes
+        self._bg_mute_bridge = bg_mute_bridge
         self._preview_wav = preview_wav
         self._preview_range = preview_range
         self.last_saved_id: Optional[str] = None
@@ -1986,6 +2157,7 @@ class ManageEffectsDialog(QDialog):
             preview_range=self._preview_range,
             effect=effect,
             duplicate=duplicate,
+            bg_mute_bridge=self._bg_mute_bridge,
             parent=self,
         )
         ensure_on_screen(dlg)
@@ -2499,6 +2671,7 @@ class TrimDialog(QDialog):
         initial_effect_id: Optional[str] = None,
         has_raw_source: bool = False,
         selected_keys: Optional[list[str]] = None,
+        bg_mute_bridge: Optional[BgMuteBridge] = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -2510,6 +2683,7 @@ class TrimDialog(QDialog):
         self._source_wav = source_wav
         self._injector = injector
         self._get_volumes = get_volumes
+        self._bg_mute_bridge = bg_mute_bridge
         self._existing = existing_clip
         self._on_change_channels = on_change_channels
         self._channel_count = int(channel_count)
@@ -2651,6 +2825,9 @@ class TrimDialog(QDialog):
 
         play_row.addWidget(self._play_btn)
         play_row.addWidget(self._send_btn)
+        if self._bg_mute_bridge is not None:
+            self._bg_mute_ctrl = BgMuteControl(self._bg_mute_bridge, self)
+            play_row.addWidget(self._bg_mute_ctrl)
         play_row.addSpacing(8)
         play_row.addWidget(self._status_lbl, 1)
         root.addLayout(play_row)
@@ -2777,6 +2954,7 @@ class TrimDialog(QDialog):
             self._get_volumes,
             preview_wav=self._source_wav,
             preview_range=(s, e),
+            bg_mute_bridge=self._bg_mute_bridge,
             parent=self,
         )
         ensure_on_screen(dlg)
@@ -2791,6 +2969,7 @@ class TrimDialog(QDialog):
             self._get_volumes,
             preview_wav=self._source_wav,
             preview_range=(s, e),
+            bg_mute_bridge=self._bg_mute_bridge,
             parent=self,
         )
         dlg.effects_changed.connect(lambda: self.reload_effects(select_id=dlg.last_saved_id))
@@ -3837,6 +4016,7 @@ class MainWindow(QMainWindow):
         clips: list[ClipEntry],
         on_save_state: Callable[[dict, list[ClipEntry]], list[str]],
         on_update_exit: Optional[Callable[[Path], None]] = None,
+        bg_controller: Optional[BackgroundAudioController] = None,
     ) -> None:
         super().__init__()
         self._ring = ring_buffer
@@ -3847,6 +4027,18 @@ class MainWindow(QMainWindow):
         )
         self._config["fast_clip_seconds"] = clamp_fast_clip_seconds(
             self._config.get("fast_clip_seconds", DEFAULT_FAST_CLIP_SECONDS)
+        )
+        self._config["bg_mute_percent"] = clamp_bg_mute_percent(
+            self._config.get("bg_mute_percent", 0)
+        )
+        self._bg_controller = bg_controller or BackgroundAudioController(
+            level_percent=self._config["bg_mute_percent"],
+            recovery_path=paths.bg_mute_recovery_path(),
+        )
+        self._bg_mute_bridge = BgMuteBridge(
+            self._bg_controller,
+            on_percent_changed=self._on_bg_mute_percent_changed,
+            parent=self,
         )
         self._clips = clips
         self._on_save_state = on_save_state
@@ -3951,6 +4143,9 @@ class MainWindow(QMainWindow):
         top.addSpacing(4)
         top.addWidget(self._status_badge)
         top.addStretch()
+
+        self._bg_mute_ctrl = BgMuteControl(self._bg_mute_bridge, self)
+        top.addWidget(self._bg_mute_ctrl)
 
         self._effects_btn = QPushButton(t("main.effects_btn"))
         self._effects_btn.setIcon(_svg_icon("sliders", "#f2f3f5", 14))
@@ -4511,6 +4706,7 @@ class MainWindow(QMainWindow):
         self._tray_close_chk.setToolTip(t("main.tray_close_tooltip"))
         self._version_lbl.setText(ltr(t("main.version_label", ver=paths.APP_VERSION)))
         self._sync_update_button()
+        self._bg_mute_ctrl.retranslate_ui()
 
         self._update_duration_labels()
         self._refresh_status()
@@ -4610,9 +4806,21 @@ class MainWindow(QMainWindow):
         self._resume_ui_timers()
 
     def hideEvent(self, event) -> None:
+        self.restore_bg_audio()
         self._pause_ui_timers()
         self._tray_trim_timer.start()
         super().hideEvent(event)
+
+    def restore_bg_audio(self) -> None:
+        """Restore any muted/ducked background apps back to normal."""
+        if hasattr(self, "_bg_mute_bridge"):
+            self._bg_mute_bridge.restore()
+
+    def _on_bg_mute_percent_changed(self, pct: int) -> None:
+        clamped = clamp_bg_mute_percent(pct)
+        if self._config.get("bg_mute_percent") != clamped:
+            self._config["bg_mute_percent"] = clamped
+            self._on_save_state(self._config, self._clips)
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
@@ -4626,6 +4834,7 @@ class MainWindow(QMainWindow):
 
     def shutdown(self) -> None:
         """Stop timers, background scan/decode/update threads, and any open popups cleanly."""
+        self.restore_bg_audio()
         self._status_restore_timer.stop()
         self._tray_trim_timer.stop()
         self._session_timer.stop()
@@ -5553,6 +5762,8 @@ class MainWindow(QMainWindow):
             self._active_snapshot = None
             self._active_selected_keys = []
             self._editing_clip = None
+            if not self.isVisible():
+                self.restore_bg_audio()
             if snap is not None:
                 snap.release()
             self._unlink_capture_wav()
@@ -5618,6 +5829,8 @@ class MainWindow(QMainWindow):
             self._active_snapshot = None
             self._active_selected_keys = []
             self._editing_clip = None
+            if not self.isVisible():
+                self.restore_bg_audio()
             if snap is not None:
                 snap.release()
             self._unlink_capture_wav()
@@ -5634,6 +5847,7 @@ class MainWindow(QMainWindow):
             self._injector,
             self.get_volumes,
             preview_wav=preview_wav,
+            bg_mute_bridge=self._bg_mute_bridge,
             parent=self,
         )
 
@@ -5686,6 +5900,7 @@ class MainWindow(QMainWindow):
             initial_effect_id=initial_effect_id,
             has_raw_source=has_raw_source,
             selected_keys=selected_keys,
+            bg_mute_bridge=self._bg_mute_bridge,
             parent=self if self.isVisible() else None,
         )
         dlg.clip_saved.connect(self._on_clip_saved)

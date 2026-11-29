@@ -6,7 +6,9 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 
+import atexit
 import ctypes
+import signal
 import sys
 from pathlib import Path
 from typing import Optional
@@ -104,11 +106,12 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     import i18n
     import updater
-    from audio_buffer import MultiChannelCapture
+    from audio_buffer import BackgroundAudioController, MultiChannelCapture
     from hotkeys import (
         ClipEntry,
         DEFAULT_FAST_CLIP_SECONDS,
         HotkeyManager,
+        clamp_bg_mute_percent,
         clamp_buffer_seconds,
         clamp_fast_clip_seconds,
         load_clips,
@@ -153,7 +156,17 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     crash_bridge.error_raised.connect(_show_crash_dialog)
 
+    bg_audio_ref: list[BackgroundAudioController] = []
+
+    def _restore_bg_audio_safe() -> None:
+        if bg_audio_ref:
+            try:
+                bg_audio_ref[0].restore()
+            except Exception:
+                pass
+
     def _on_unhandled(summary: str, _tb: str) -> None:
+        _restore_bg_audio_safe()
         if QApplication.instance() is not None:
             crash_bridge.error_raised.emit(summary)
         else:
@@ -209,6 +222,29 @@ def main(argv: Optional[list[str]] = None) -> int:
     ring = MultiChannelCapture(duration_s=float(max(buf_s, fast_s)))
     injector = MicInjector()
     hotkeys = HotkeyManager()
+    bg_audio = BackgroundAudioController(
+        level_percent=clamp_bg_mute_percent(config.get("bg_mute_percent", 0)),
+        recovery_path=paths.bg_mute_recovery_path(),
+    )
+    bg_audio_ref.append(bg_audio)
+    bg_audio.recover_if_needed()
+    atexit.register(_restore_bg_audio_safe)
+    for _sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            _prev_handler = signal.getsignal(_sig)
+
+            def _make_sig_handler(prev):
+                def _handler(signum, frame):
+                    _restore_bg_audio_safe()
+                    if callable(prev):
+                        prev(signum, frame)
+                    else:
+                        raise SystemExit(0)
+                return _handler
+
+            signal.signal(_sig, _make_sig_handler(_prev_handler))
+        except Exception:
+            pass
 
     ring.set_include_discord(True)
     try:
@@ -254,7 +290,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         if update_exit_ref:
             update_exit_ref[0](installer_path)
 
-    win = MainWindow(ring, injector, config, clips, apply_hotkeys, on_update_exit=_on_update_exit)
+    win = MainWindow(
+        ring,
+        injector,
+        config,
+        clips,
+        apply_hotkeys,
+        on_update_exit=_on_update_exit,
+        bg_controller=bg_audio,
+    )
     ring.set_status_callback(lambda state, detail: win.loopback_status_changed.emit(state, detail))
     window_ref.append(win)
     apply_hotkeys(config, clips)
@@ -316,10 +360,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         if cleaned_up["done"]:
             return
         cleaned_up["done"] = True
+        _restore_bg_audio_safe()
         win.hide()
         tray.hide()
         app.processEvents()
         win.shutdown()
+        _restore_bg_audio_safe()
         hotkeys.stop()
         injector.close()
         ring.stop()
@@ -369,6 +415,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     # Minimize to tray or exit cleanly on X button depending on user preference
     def on_close(event) -> None:
         if bool(config.get("minimize_to_tray", True)):
+            win.restore_bg_audio()
             event.ignore()
             win.hide()
         else:
@@ -376,6 +423,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             quit_app()
 
     win.closeEvent = on_close
+    app.aboutToQuit.connect(cleanup_all)
+    app.commitDataRequest.connect(lambda _mgr: _restore_bg_audio_safe())
     if not start_minimized:
         ensure_on_screen(win)
         win.show()

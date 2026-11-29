@@ -1445,7 +1445,8 @@ class BgMuteControl(QWidget):
         lay.setSpacing(2)
 
         self._toggle_btn = QPushButton()
-        self._toggle_btn.setIconSize(QSize(13, 13))
+        self._toggle_btn.setFixedWidth(34)
+        self._toggle_btn.setIconSize(QSize(15, 15))
         self._toggle_btn.clicked.connect(self._on_toggle)
 
         self._level_btn = QPushButton()
@@ -1501,18 +1502,14 @@ class BgMuteControl(QWidget):
         menu.exec(pos)
 
     def _sync_ui(self, active: bool, pct: int) -> None:
+        self._toggle_btn.setText("")
         if active:
             self._toggle_btn.setObjectName("Danger")
-            self._toggle_btn.setIcon(_svg_icon("speaker_mute", "#f28c8c", 13))
-            if pct <= 0:
-                self._toggle_btn.setText(t("bg_mute.btn_active_mute"))
-            else:
-                self._toggle_btn.setText(t("bg_mute.btn_active_duck", pct=pct))
+            self._toggle_btn.setIcon(_svg_icon("speaker_mute", "#f28c8c", 15))
             self._toggle_btn.setToolTip(t("bg_mute.tooltip_active"))
         else:
             self._toggle_btn.setObjectName("")
-            self._toggle_btn.setIcon(_svg_icon("speaker_mute", "#b4b9c2", 13))
-            self._toggle_btn.setText(t("bg_mute.btn_off"))
+            self._toggle_btn.setIcon(_svg_icon("speaker_mute", "#b4b9c2", 15))
             self._toggle_btn.setToolTip(t("bg_mute.tooltip_off"))
         self._toggle_btn.style().unpolish(self._toggle_btn)
         self._toggle_btn.style().polish(self._toggle_btn)
@@ -2366,12 +2363,14 @@ class ChannelPickerDialog(QDialog):
         get_volumes: Callable[[], tuple[bool, float, float]],
         *,
         initial_selected: Optional[list[str]] = None,
+        bg_mute_bridge: Optional[BgMuteBridge] = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self._snapshot = snapshot
         self._injector = injector
         self._get_volumes = get_volumes
+        self._bg_mute_bridge = bg_mute_bridge
 
         self.setWindowTitle(t("picker.window_title"))
         self.setWindowIcon(make_app_icon())
@@ -2419,6 +2418,9 @@ class ChannelPickerDialog(QDialog):
         hdr.addWidget(title)
         hdr.addStretch()
         hdr.addWidget(sub)
+        if self._bg_mute_bridge is not None:
+            self._bg_mute_ctrl = BgMuteControl(self._bg_mute_bridge, self)
+            hdr.addWidget(self._bg_mute_ctrl)
         root.addLayout(hdr)
 
         # Channel list
@@ -5746,6 +5748,7 @@ class MainWindow(QMainWindow):
             self._injector,
             self.get_volumes,
             initial_selected=self._active_selected_keys,
+            bg_mute_bridge=self._bg_mute_bridge,
             parent=self if self.isVisible() else None,
         )
         picker.channels_confirmed.connect(self._on_channels_confirmed)

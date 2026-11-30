@@ -12,6 +12,7 @@ import ssl
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -281,7 +282,7 @@ def _is_missing_issuer_ssl_error(exc: BaseException) -> bool:
     return "unable to get issuer certificate" in msg or "unable to get local issuer certificate" in msg
 
 
-def _refresh_windows_root_store(urls: list[str], timeout: float = 5.0) -> bool:
+def _refresh_windows_root_store(urls: list[str], timeout: float = 15.0) -> bool:
     """Trigger Windows Automatic Root Certificate Update via strict WinHTTP TLS for trusted hosts."""
     if sys.platform != "win32":
         return False
@@ -300,7 +301,7 @@ def _refresh_windows_root_store(urls: list[str], timeout: float = 5.0) -> bool:
     try:
         import ctypes.wintypes as wt
 
-        wh = ctypes.windll.winhttp
+        wh = ctypes.WinDLL("winhttp", use_last_error=True)
         wh.WinHttpOpen.argtypes = [wt.LPCWSTR, wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD]
         wh.WinHttpOpen.restype = wt.LPVOID
         wh.WinHttpSetTimeouts.argtypes = [wt.LPVOID, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
@@ -315,10 +316,14 @@ def _refresh_windows_root_store(urls: list[str], timeout: float = 5.0) -> bool:
             wt.LPVOID, wt.LPCWSTR, wt.DWORD, wt.LPVOID, wt.DWORD, wt.DWORD, ctypes.c_size_t,
         ]
         wh.WinHttpSendRequest.restype = wt.BOOL
+        wh.WinHttpReceiveResponse.argtypes = [wt.LPVOID, wt.LPVOID]
+        wh.WinHttpReceiveResponse.restype = wt.BOOL
         wh.WinHttpCloseHandle.argtypes = [wt.LPVOID]
         wh.WinHttpCloseHandle.restype = wt.BOOL
 
-        ms = max(1000, min(5000, int(timeout * 1000)))
+        # Windows AutoRootUpdate fetches missing root CAs from Windows Update on first contact,
+        # which can take >5s on a cold store. Give it up to 15s to complete cleanly.
+        ms = max(3000, min(15000, int(timeout * 1000)))
         session = wh.WinHttpOpen("ClipMic-TLS-Sync/1.0", 4, None, None, 0)  # WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
         if not session:
             session = wh.WinHttpOpen("ClipMic-TLS-Sync/1.0", 0, None, None, 0)  # WINHTTP_ACCESS_TYPE_DEFAULT_PROXY
@@ -339,7 +344,15 @@ def _refresh_windows_root_store(urls: list[str], timeout: float = 5.0) -> bool:
                         continue
                     try:
                         if wh.WinHttpSendRequest(req, None, 0, None, 0, 0, 0):
+                            # Receive response so Schannel finishes full chain verification & store commit
+                            wh.WinHttpReceiveResponse(req, None)
                             refreshed = True
+                        else:
+                            logger.debug(
+                                "WinHTTP root refresh failed for %s (winerr=%d)",
+                                host,
+                                ctypes.get_last_error(),
+                            )
                     finally:
                         wh.WinHttpCloseHandle(req)
                 finally:
@@ -381,9 +394,18 @@ def _open_trusted_url(
             targets = [url]
             if redirect_handler.last_url:
                 targets.append(redirect_handler.last_url)
-            if _refresh_windows_root_store(targets, timeout=min(timeout, 5.0)):
-                retry_opener, _ = _build_safe_opener()
-                resp = retry_opener.open(req, timeout=timeout)
+            if _refresh_windows_root_store(targets, timeout=max(timeout, 15.0)):
+                try:
+                    retry_opener, _ = _build_safe_opener()
+                    resp = retry_opener.open(req, timeout=timeout)
+                except (ssl.SSLError, urllib.error.URLError) as retry_exc:
+                    if _is_missing_issuer_ssl_error(retry_exc):
+                        # Brief settle wait in case Crypt32 is still committing the new root cert
+                        time.sleep(0.35)
+                        final_opener, _ = _build_safe_opener()
+                        resp = final_opener.open(req, timeout=timeout)
+                    else:
+                        raise
             else:
                 raise
         else:

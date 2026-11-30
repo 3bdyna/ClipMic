@@ -796,6 +796,27 @@ class TestUpdaterAndReleaseGuardrails(unittest.TestCase):
             self.assertIs(resp, ok_resp)
             mock_refresh.assert_called_once()
             self.assertEqual(mock_refresh.call_args[0][0], [url])
+            self.assertGreaterEqual(mock_refresh.call_args[1]["timeout"], 15.0)
+
+        # Delayed Crypt32 store commit: second retry after brief settle wait succeeds
+        third_opener = mock.Mock()
+        third_opener.open.return_value = ok_resp
+        retry_fail_opener = mock.Mock()
+        retry_fail_opener.open.side_effect = missing_err
+        with mock.patch.object(
+            updater,
+            "_build_safe_opener",
+            side_effect=[
+                (first_opener, redirect_h),
+                (retry_fail_opener, redirect_h),
+                (third_opener, redirect_h),
+            ],
+        ), mock.patch.object(updater, "_refresh_windows_root_store", return_value=True), mock.patch.object(
+            updater.time, "sleep"
+        ) as mock_sleep:
+            resp2 = updater._open_trusted_url(url, headers={"User-Agent": "ClipMic/1.0.1"}, timeout=5.0)
+            self.assertIs(resp2, ok_resp)
+            mock_sleep.assert_called_once()
 
         # Non-issuer SSL error (e.g. hostname mismatch / revoked cert) must NOT trigger refresh
         other_err = urllib.error.URLError(ssl.SSLCertVerificationError(1, "hostname mismatch"))

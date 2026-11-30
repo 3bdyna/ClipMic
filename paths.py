@@ -17,7 +17,7 @@ except ImportError:  # pragma: no cover
     winreg = None  # type: ignore[assignment]
 
 APP_NAME = "ClipMic"
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 GITHUB_REPO = "3bdyna/clipmic"
 STARTUP_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 STARTUP_VALUE_NAME = "ClipMic"

@@ -3356,6 +3356,35 @@ class MultiChannelCapture:
             if self._lib.has_rendertap():
                 self._rendertap_handle = self._lib.rendertap_create(self.duration_s)
 
+    def reattach_after_audio_restart(self) -> None:
+        """Drop invalidated per-app/device WASAPI handles after Audiosrv restarts and re-attach immediately."""
+        if not self._running or not self._use_procloop:
+            return
+        to_destroy: list[int] = []
+        with self._lock:
+            for ch in self._channels.values():
+                for h in ch.handles.values():
+                    to_destroy.append(h)
+                ch.handles.clear()
+        self._close_native_device_handles()
+
+        def _cleanup_and_rescan() -> None:
+            for h in to_destroy:
+                try:
+                    self._lib.destroy(h)
+                except Exception:
+                    pass
+            try:
+                self._scan_once()
+            except Exception as exc:
+                _log.debug("Post-Audiosrv rescan error: %s", exc)
+
+        threading.Thread(
+            target=_cleanup_and_rescan,
+            name="ClipMic-AudioRestartReattach",
+            daemon=True,
+        ).start()
+
     def _sync_clean_voice_capture(self, has_game: bool) -> None:
         """Keep Tier 1 RenderTap running and open Tier 2 native dual-endpoint loopback lazily only when needed."""
         if not self._running or not self._use_procloop:

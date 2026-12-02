@@ -5691,6 +5691,8 @@ class MainWindow(QMainWindow):
         self._apo_btn.setDisabled(False)
         if hasattr(self._ring, "resume_rendertap"):
             self._ring.resume_rendertap()
+        if hasattr(self._ring, "reattach_after_audio_restart"):
+            self._ring.reattach_after_audio_restart()
         if hasattr(self._ring, "restart_mic"):
             self._ring.restart_mic()
         self._start_device_scan()

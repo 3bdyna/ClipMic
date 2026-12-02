@@ -619,6 +619,7 @@ static DWORD WINAPI CaptureThreadProc(LPVOID param) {
 
     if (SUCCEEDED(hr) && client && capture) {
         HANDLE events[2] = {sess->stop_event, sess->ready_event};
+        uint32_t timeout_ticks = 0;
 
         while (true) {
             DWORD wr = WaitForMultipleObjects(2, events, FALSE, 25);
@@ -627,16 +628,41 @@ static DWORD WINAPI CaptureThreadProc(LPVOID param) {
             }
             if (wr == WAIT_TIMEOUT) {
                 // Keep timeline advancing with silence when the target app pauses audio output
-                std::lock_guard<std::mutex> lk(sess->buf_mtx);
-                sess->PadGapToQpcLocked(QueryQpc(), 50);
-                continue;
-            }
-            if (wr != WAIT_OBJECT_0 + 1) {
+                {
+                    std::lock_guard<std::mutex> lk(sess->buf_mtx);
+                    sess->PadGapToQpcLocked(QueryQpc(), 50);
+                }
+                // Periodically probe WASAPI so Audiosrv restarts / device invalidations
+                // exit immediately instead of padding silence forever on a dead IAudioClient.
+                if (++timeout_ticks < 8) {
+                    continue;
+                }
+                timeout_ticks = 0;
+                UINT32 probe_frames = 0;
+                HRESULT probe_hr = capture->GetNextPacketSize(&probe_frames);
+                if (FAILED(probe_hr)) {
+                    sess->last_hr.store(static_cast<int32_t>(probe_hr), std::memory_order_relaxed);
+                    break;
+                }
+                if (probe_frames == 0) {
+                    continue;
+                }
+            } else if (wr != WAIT_OBJECT_0 + 1) {
                 break;
+            } else {
+                timeout_ticks = 0;
             }
 
             UINT32 packet_frames = 0;
-            while (SUCCEEDED(capture->GetNextPacketSize(&packet_frames)) && packet_frames > 0) {
+            while (true) {
+                hr = capture->GetNextPacketSize(&packet_frames);
+                if (FAILED(hr)) {
+                    sess->last_hr.store(static_cast<int32_t>(hr), std::memory_order_relaxed);
+                    break;
+                }
+                if (packet_frames == 0) {
+                    break;
+                }
                 BYTE* data = nullptr;
                 UINT32 num_frames = 0;
                 DWORD flags = 0;

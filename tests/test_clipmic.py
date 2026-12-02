@@ -1255,13 +1255,75 @@ class TestCleanGameVoiceSubtraction(unittest.TestCase):
 
         dummy = np.zeros((480, 2), dtype=np.float32)
         peaks = np.zeros(120, dtype=np.float32)
-        chs = [
-            ChannelClip("__game_clean__", "Cod + Voice", "game_voice", dummy, 48000, -10.0, -20.0, 10, peaks),
+        chs_detected = [
+            ChannelClip("__game_clean__", "Cod + Voice", "game_voice", dummy, 48000, -10.0, -20.0, 10, peaks, auto_select=True),
             ChannelClip("cod", "Cod", "game", dummy, 48000, -9.0, -19.0, 10, peaks),
             ChannelClip("discord", "Discord", "app", dummy, 48000, -6.0, -15.0, 10, peaks),
         ]
-        self.assertEqual(choose_default_channels(chs), ["__game_clean__"])
-        self.assertEqual(choose_fast_clip_channels(chs), ["__game_clean__"])
+        self.assertEqual(choose_default_channels(chs_detected), ["__game_clean__"])
+        self.assertEqual(choose_fast_clip_channels(chs_detected), ["__game_clean__"])
+
+        # When no hidden voice was detected (e.g. Fortnite/CS2), stay on 100%-pure per-app game track
+        chs_no_hidden = [
+            ChannelClip("fortnite", "Fortnite", "game", dummy, 48000, -9.0, -19.0, 10, peaks),
+            ChannelClip("__game_clean__", "Fortnite + Voice", "game_voice", dummy, 48000, -10.0, -20.0, 10, peaks, auto_select=False),
+            ChannelClip("discord", "Discord", "app", dummy, 48000, -6.0, -15.0, 10, peaks),
+        ]
+        self.assertEqual(choose_default_channels(chs_no_hidden), ["fortnite"])
+        self.assertEqual(choose_fast_clip_channels(chs_no_hidden), ["fortnite"])
+
+    def test_extract_clean_game_voice_cancels_calm_discord_over_loud_game(self):
+        from audio_buffer import CAPTURE_SAMPLE_RATE, extract_clean_game_voice
+
+        rng = np.random.default_rng(123)
+        sr = CAPTURE_SAMPLE_RATE
+        n = sr * 4  # 4 seconds (triggers overlapping 2s chunks)
+        t = np.arange(n, dtype=np.float32) / float(sr)
+
+        # Loud continuous game SFX (-12 dB)
+        game_sfx = (rng.standard_normal((n, 2)).astype(np.float32) * 0.25)
+
+        # Calm short Discord speech ONLY during 1.0s..2.2s (-26 dB)
+        discord = np.zeros((n, 2), dtype=np.float32)
+        s0, s1 = int(1.0 * sr), int(2.2 * sr)
+        discord[s0:s1, 0] = 0.05 * np.sin(2.0 * np.pi * 240.0 * t[s0:s1]) + 0.03 * rng.standard_normal(s1 - s0)
+        discord[s0:s1, 1] = 0.05 * np.sin(2.0 * np.pi * 240.0 * t[s0:s1]) + 0.03 * rng.standard_normal(s1 - s0)
+
+        # Hidden in-game enemy voice during 2.5s..3.5s
+        hidden_vc = np.zeros((n, 2), dtype=np.float32)
+        v0, v1 = int(2.5 * sr), int(3.5 * sr)
+        hidden_vc[v0:v1, 0] = 0.12 * np.sin(2.0 * np.pi * 510.0 * t[v0:v1])
+        hidden_vc[v0:v1, 1] = 0.12 * np.sin(2.0 * np.pi * 510.0 * t[v0:v1])
+
+        # Delay game by 652 samples and discord by 1156 samples (matching real Windows WASAPI!)
+        g_del = np.zeros_like(game_sfx)
+        g_del[652:] = 0.90 * game_sfx[: n - 652]
+        d_del = np.zeros_like(discord)
+        d_del[1156:] = 0.98 * discord[: n - 1156]
+
+        # Case 1: CoD-style (hidden enemy voice present)
+        sys_with_vc = g_del + hidden_vc + d_del
+        clean_vc, has_vc = extract_clean_game_voice(sys_with_vc, [discord], [game_sfx], sr)
+        self.assertTrue(has_vc, "Should dynamically detect hidden in-game voice chat")
+
+        # Verify calm Discord was crushed during 1.0s..2.2s
+        sl = slice(s0 + 1200, s1 + 1100)
+        target_true = g_del[sl] + hidden_vc[sl]
+        before_err = float(np.mean((sys_with_vc[sl] - target_true) ** 2))
+        after_err = float(np.mean((clean_vc[sl] - target_true) ** 2))
+        atten_db = 10.0 * np.log10(before_err / max(after_err, 1e-12))
+        self.assertGreater(atten_db, 28.0, f"Expected >28 dB calm Discord cancellation, got {atten_db:.1f} dB")
+
+        # Case 2: Fortnite/CS2-style (NO hidden voice, only game + discord)
+        sys_no_vc = g_del + d_del
+        _clean_no_vc, has_vc_false = extract_clean_game_voice(sys_no_vc, [discord], [game_sfx], sr)
+        self.assertFalse(has_vc_false, "Should NOT flag hidden voice when per-app game already has all audio")
+
+    def test_overlays_and_clipmic_not_classified_as_games(self):
+        from audio_buffer import detect_channel_kind
+
+        for exe in ("NVIDIA Overlay.exe", "nvcontainer.exe", "NVIDIA Broadcast.exe", "ClipMic.exe"):
+            self.assertEqual(detect_channel_kind(exe, check_modules=False), "app")
 
     def test_clean_game_voice_config_persistence(self):
         with tempfile.TemporaryDirectory() as td:

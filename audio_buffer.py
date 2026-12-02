@@ -1242,6 +1242,26 @@ class LoopbackRingBuffer:
             self._close_stream_only()
             self._set_state("stopped", "")
 
+    def _write_silence_locked(self, count: int) -> None:
+        """Write `count` frames of zero silence into the ring buffer (caller holds self._lock)."""
+        cap = self._capacity
+        if count <= 0 or cap <= 0:
+            return
+        if count >= cap:
+            self._buf.fill(0)
+            self._write_pos = 0
+            self._filled = cap
+            return
+        end = self._write_pos + count
+        if end <= cap:
+            self._buf[self._write_pos:end].fill(0)
+        else:
+            first = cap - self._write_pos
+            self._buf[self._write_pos:].fill(0)
+            self._buf[:count - first].fill(0)
+        self._write_pos = end % cap
+        self._filled = min(cap, self._filled + count)
+
     def _on_audio(self, in_data, frame_count: int, time_info, status_flags):
         pa_continue = self._pa_continue
         if not self._running or not in_data:
@@ -1265,10 +1285,19 @@ class LoopbackRingBuffer:
             self._last_signal_ts = time.monotonic()
 
         n = len(frames)
+        now_qpc = _query_qpc()
+        freq = _query_qpc_freq()
         with self._lock:
             cap = self._capacity
             if cap <= 0 or frames.shape[1] != self._buf.shape[1]:
                 return (None, pa_continue)
+            # Pad any silence pause (e.g. silent loading screen) so timeline stays locked to per-app QPC
+            if self._last_callback_qpc > 0 and now_qpc > self._last_callback_qpc and self.sample_rate > 0:
+                dt_s = (now_qpc - self._last_callback_qpc) / float(freq)
+                if dt_s > 0.08:
+                    gap_frames = int(round(dt_s * self.sample_rate)) - n
+                    if gap_frames > int(0.05 * self.sample_rate):
+                        self._write_silence_locked(min(cap, gap_frames))
             if n >= cap:
                 self._buf[:] = frames[-cap:]
                 self._write_pos = 0
@@ -1284,7 +1313,7 @@ class LoopbackRingBuffer:
                 self._write_pos = end % cap
                 self._filled = min(cap, self._filled + n)
             self._last_callback_ts = time.monotonic()
-            self._last_callback_qpc = _query_qpc()
+            self._last_callback_qpc = now_qpc
 
         return (None, pa_continue)
 
@@ -1325,16 +1354,32 @@ class LoopbackRingBuffer:
     def snapshot_with_qpc(self) -> tuple[np.ndarray, int, int, int]:
         """Return a chronological copy of buffered audio plus end QPC timestamp and frequency."""
         freq = _query_qpc_freq()
+        now_qpc = _query_qpc()
         with self._lock:
             if self._filled == 0:
-                return np.zeros((0, self.channels), dtype=np.int16), self.sample_rate, _query_qpc(), freq
+                return np.zeros((0, self.channels), dtype=np.int16), self.sample_rate, now_qpc, freq
             if self._filled < self._capacity:
                 data = self._buf[:self._filled].copy()
             else:
                 pos = self._write_pos
                 data = np.concatenate((self._buf[pos:], self._buf[:pos]), axis=0)
-            end_qpc = self._last_callback_qpc or _query_qpc()
-            return data, self.sample_rate, end_qpc, freq
+            end_qpc = self._last_callback_qpc or now_qpc
+            cap = self._capacity
+            sr = self.sample_rate
+            ch = self.channels
+        # Pad tail silence up to wall-clock now so snapshot aligns with per-app procloop
+        if end_qpc > 0 and now_qpc > end_qpc and sr > 0 and cap > 0:
+            dt_s = (now_qpc - end_qpc) / float(freq)
+            if dt_s > 0.03:
+                tail_frames = min(cap, int(round(dt_s * sr)))
+                if tail_frames > 0:
+                    if tail_frames >= cap:
+                        data = np.zeros((cap, ch), dtype=np.int16)
+                    else:
+                        pad = np.zeros((tail_frames, ch), dtype=np.int16)
+                        data = np.concatenate((data, pad), axis=0)[-cap:]
+                    end_qpc = now_qpc
+        return data, sr, end_qpc, freq
 
     def buffered_seconds(self) -> float:
         with self._lock:
@@ -1358,6 +1403,9 @@ _NON_GAME_EXES: set[str] = {
     "telegram", "whatsapp", "skype", "ts3client_win64", "mumble",
     "spotify", "vlc", "wmplayer", "foobar2000", "itunes", "musicbee", "audacity",
     "obs64", "obs32", "streamlabs obs", "voicemeeter", "voicemeeterpro",
+    "voicemeeter8", "voicemeeter8x64", "steelseriesgg", "steelseriessonar",
+    "nvidia overlay", "nvcontainer", "nvidia broadcast", "nvidia share", "nvbroadcast",
+    "clipmic", "medal", "medalencoder", "rtss", "msiafterburner",
     "explorer", "shellexperiencehost", "applicationframehost", "searchhost",
     "python", "pythonw", "powershell", "pwsh", "cmd", "windowsterminal",
     "code", "devenv", "steamwebhelper", "steam", "epicgameslauncher", "riotclientservices",
@@ -2024,119 +2072,364 @@ def is_channel_audible(
     return audible, peak_db, rms_db
 
 
-def subtract_reference_tracks(
-    system_audio: np.ndarray,
-    ref_tracks: list[np.ndarray],
-    sample_rate: int = CAPTURE_SAMPLE_RATE,
-    *,
-    max_lag_ms: float = 250.0,
-    filter_taps: int = 33,
-    min_corr: float = 0.08,
-) -> np.ndarray:
-    """Subtract known per-app reference tracks (e.g., Discord, Chrome) from a system loopback mix.
-
-    Uses bounded FFT cross-correlation to align each reference track to the headset mix and a
-    short regularized least-squares FIR filter per stereo channel to cancel both exact gain and
-    fractional-sample delay / mild linear endpoint phase shifts. Pure NumPy, strictly non-amplifying.
-    """
-    arr = np.asarray(system_audio, dtype=np.float32)
+def _to_stereo_f32(audio: np.ndarray, target_len: Optional[int] = None) -> np.ndarray:
+    arr = np.asarray(audio, dtype=np.float32)
     if arr.size == 0:
-        return np.zeros((0, CAPTURE_CHANNELS), dtype=np.float32)
+        return np.zeros((0 if target_len is None else target_len, CAPTURE_CHANNELS), dtype=np.float32)
     if arr.ndim == 1:
         out = np.column_stack((arr, arr)).astype(np.float32, copy=True)
     elif arr.shape[1] == 1:
         out = np.repeat(arr, 2, axis=1).astype(np.float32, copy=True)
     else:
         out = arr[:, :2].astype(np.float32, copy=True)
+    if target_len is not None:
+        if len(out) < target_len:
+            padded = np.zeros((target_len, CAPTURE_CHANNELS), dtype=np.float32)
+            padded[target_len - len(out):] = out
+            return padded
+        if len(out) > target_len:
+            return out[-target_len:].copy()
+    return out
 
+
+def _shift_1d(x: np.ndarray, lag: int) -> np.ndarray:
+    n = len(x)
+    if lag == 0:
+        return x
+    out = np.zeros(n, dtype=np.float32)
+    if lag > 0:
+        if lag < n:
+            out[lag:] = x[: n - lag]
+    else:
+        shift = -lag
+        if shift < n:
+            out[: n - shift] = x[shift:]
+    return out
+
+
+def _fit_reference_chunk(
+    y_seg: np.ndarray,
+    r_seg: np.ndarray,
+    *,
+    max_lag: int,
+    taps: int = 11,
+    min_corr: float = 0.08,
+    reg_factor: float = 1e-7,
+) -> np.ndarray:
+    """Estimate the exact contribution of `r_seg` inside `y_seg` for one audio chunk.
+
+    Uses active-frame correlation (so calm/short speech is never drowned out by silence),
+    then compares a flat-frequency 1-tap scalar match (ideal for 48 kHz Windows mixes, ~40+ dB)
+    against a sharp low-regularization 11-tap FIR (for 44.1 kHz resampling or mild headset EQ),
+    picking FIR only when it meaningfully beats 1-tap. Strictly non-amplifying.
+    """
+    n = len(y_seg)
+    if n < 64:
+        return np.zeros_like(y_seg)
+
+    y_m = y_seg.mean(axis=1)
+    r_m = r_seg.mean(axis=1)
+    r_energy = float(np.dot(r_m, r_m))
+    y_energy = float(np.dot(y_m, y_m))
+    if r_energy < 1e-7 * n or y_energy < 1e-8 * n:
+        return np.zeros_like(y_seg)
+
+    # Fast coarse lag via 4x boxcar-averaged FFT (~12 kHz, anti-aliased), then exact 48 kHz refinement
+    ml = min(max_lag, n // 2)
+    dec = 4 if n >= 8192 and ml >= 16 else 1
+    if dec > 1:
+        nd = n // dec
+        y_d = y_m[: nd * dec].reshape(nd, dec).mean(axis=1)
+        r_d = r_m[: nd * dec].reshape(nd, dec).mean(axis=1)
+        nfft_d = 1 << (2 * nd - 1).bit_length()
+        xc_d = np.fft.irfft(np.fft.rfft(y_d, n=nfft_d) * np.conj(np.fft.rfft(r_d, n=nfft_d)), n=nfft_d)
+        ml_d = min(ml // dec + 2, nd // 2)
+        win_d = np.concatenate((xc_d[nfft_d - ml_d : nfft_d], xc_d[: ml_d + 1]))
+        coarse_lag = (int(np.argmax(np.abs(win_d))) - ml_d) * dec
+        # Refine exact integer lag at full 48 kHz in [coarse_lag - 8, coarse_lag + 8]
+        best_lag = coarse_lag
+        best_val = -1.0
+        lo = max(-ml, coarse_lag - 8)
+        hi = min(ml, coarse_lag + 8)
+        for cand in range(lo, hi + 1):
+            if cand > 0:
+                val = abs(float(np.dot(y_m[cand:], r_m[: n - cand])))
+            elif cand < 0:
+                s = -cand
+                val = abs(float(np.dot(y_m[: n - s], r_m[s:])))
+            else:
+                val = abs(float(np.dot(y_m, r_m)))
+            if val > best_val:
+                best_val = val
+                best_lag = cand
+        lag = best_lag
+        peak_val = best_val
+    else:
+        nfft = 1 << (2 * n - 1).bit_length()
+        xcorr = np.fft.irfft(np.fft.rfft(y_m, n=nfft) * np.conj(np.fft.rfft(r_m, n=nfft)), n=nfft)
+        win = np.concatenate((xcorr[nfft - ml : nfft], xcorr[: ml + 1]))
+        peak_idx = int(np.argmax(np.abs(win)))
+        lag = peak_idx - ml
+        peak_val = float(abs(win[peak_idx]))
+
+    # Measure correlation over active speech/audio blocks of the aligned reference
+    rm_al = _shift_1d(r_m, lag)
+    blk = 960  # 20 ms at 48 kHz
+    nb = n // blk
+    if nb >= 2:
+        r_blk = np.sqrt(np.mean(rm_al[: nb * blk].reshape(nb, blk) ** 2, axis=1))
+        thr = max(1e-4, 0.08 * float(r_blk.max()))
+        act_b = r_blk > thr
+        if np.any(act_b):
+            act = np.repeat(act_b, blk)
+            y_act = y_m[: nb * blk][act]
+            r_act = rm_al[: nb * blk][act]
+            ye_act = float(np.dot(y_act, y_act))
+            re_act = float(np.dot(r_act, r_act))
+            corr = abs(float(np.dot(y_act, r_act))) / (float(np.sqrt(ye_act * re_act)) + 1e-12)
+        else:
+            corr = peak_val / (float(np.sqrt(y_energy * r_energy)) + 1e-12)
+    else:
+        corr = peak_val / (float(np.sqrt(y_energy * r_energy)) + 1e-12)
+
+    if corr < min_corr:
+        return np.zeros_like(y_seg)
+
+    taps_eff = max(3, int(taps) | 1)
+    if taps_eff >= n // 2:
+        taps_eff = max(3, (n // 4) | 1)
+    half = taps_eff // 2
+    idx_grid = np.abs(np.arange(taps_eff)[:, None] - np.arange(taps_eff)[None, :])
+    diag_idx = np.diag_indices(taps_eff)
+
+    y_hat = np.zeros_like(y_seg)
+    for c in range(CAPTURE_CHANNELS):
+        r_al = _shift_1d(r_seg[:, c], lag)
+        e_rc = float(np.dot(r_al, r_al))
+        yc = y_seg[:, c]
+        e_yc = float(np.dot(yc, yc))
+        if e_rc < 1e-8 * n or e_yc < 1e-9 * n:
+            continue
+
+        # 1. Exact flat-frequency 1-tap scalar match (zero high-frequency consonant blur)
+        alpha = float(np.dot(yc, r_al)) / (e_rc + 1e-12)
+        best_yh: Optional[np.ndarray] = None
+        best_e = e_yc
+        if -4.0 <= alpha <= 4.0:
+            yh_1 = (alpha * r_al).astype(np.float32)
+            e_1 = float(np.dot(yc - yh_1, yc - yh_1))
+            if e_1 < best_e:
+                best_yh = yh_1
+                best_e = e_1
+
+        # 2. Sharp low-regularization FIR via direct time-domain dot products (no full-length FFT)
+        ac = np.empty(taps_eff, dtype=np.float64)
+        ac[0] = e_rc
+        for k in range(1, taps_eff):
+            ac[k] = float(np.dot(r_al[k:], r_al[: n - k]))
+        p_vec = np.empty(taps_eff, dtype=np.float64)
+        for k in range(taps_eff):
+            m = k - half
+            if m > 0:
+                p_vec[k] = float(np.dot(yc[m:], r_al[: n - m]))
+            elif m < 0:
+                s = -m
+                p_vec[k] = float(np.dot(yc[: n - s], r_al[s:]))
+            else:
+                p_vec[k] = float(np.dot(yc, r_al))
+
+        A = ac[idx_grid].copy()
+        A[diag_idx] += max(1e-9, reg_factor * float(ac[0]))
+        try:
+            h = np.linalg.solve(A, p_vec).astype(np.float32)
+        except np.linalg.LinAlgError:
+            h = None
+
+        if h is not None and float(np.dot(h, h)) <= 16.0:
+            yh_f = np.convolve(r_al, h, mode="same").astype(np.float32)
+            e_f = float(np.dot(yc - yh_f, yc - yh_f))
+            # Prefer sharp FIR over flat 1-tap only when it beats 1-tap by >= 0.5% of removed energy
+            # (e.g. fractional-sample delay or 44.1->48 kHz resampling on another PC)
+            removed_1 = max(0.0, e_yc - best_e)
+            if best_yh is None or (e_f < best_e - 0.005 * removed_1):
+                if e_f < e_yc:
+                    best_yh = yh_f
+
+        if best_yh is not None:
+            y_hat[:, c] = best_yh
+
+    return y_hat
+
+
+def _fit_reference_overlap_add(
+    est_y: np.ndarray,
+    ref: np.ndarray,
+    sample_rate: int = CAPTURE_SAMPLE_RATE,
+    *,
+    max_lag_ms: float = 500.0,
+    chunk_s: float = 2.0,
+    filter_taps: int = 11,
+    min_corr: float = 0.08,
+) -> np.ndarray:
+    """Fit `ref` inside `est_y` using 50%-overlapping Hann chunks (O(1) RAM even on 180s buffers)."""
+    n = len(est_y)
+    if n < 64:
+        return np.zeros_like(est_y)
+
+    chunk_n = max(4096, int(round(chunk_s * sample_rate)))
+    max_lag = max(1, int(round(sample_rate * max_lag_ms / 1000.0)))
+
+    if n <= int(chunk_n * 1.25):
+        return _fit_reference_chunk(
+            est_y,
+            ref,
+            max_lag=min(max_lag, n // 2),
+            taps=filter_taps,
+            min_corr=min_corr,
+        )
+
+    hop_n = chunk_n // 2
+    hann = np.hanning(chunk_n).astype(np.float32)[:, None]
+    yh_acc = np.zeros_like(est_y)
+    w_acc = np.zeros((n, 1), dtype=np.float32)
+
+    starts = list(range(0, n - chunk_n + 1, hop_n))
+    if not starts or starts[-1] + chunk_n < n:
+        starts.append(max(0, n - chunk_n))
+
+    for s in starts:
+        e = s + chunk_n
+        yh_c = _fit_reference_chunk(
+            est_y[s:e],
+            ref[s:e],
+            max_lag=min(max_lag, chunk_n // 2),
+            taps=filter_taps,
+            min_corr=min_corr,
+        )
+        yh_acc[s:e] += yh_c * hann
+        w_acc[s:e] += hann
+
+    mask = w_acc[:, 0] > 1e-6
+    yh_acc[mask] /= w_acc[mask]
+    return yh_acc
+
+
+def extract_clean_game_voice(
+    system_audio: np.ndarray,
+    app_tracks: list[np.ndarray],
+    game_tracks: list[np.ndarray],
+    sample_rate: int = CAPTURE_SAMPLE_RATE,
+    *,
+    max_lag_ms: float = 500.0,
+    filter_taps: int = 11,
+) -> tuple[np.ndarray, bool]:
+    """Produce a clean `<Game> + Voice` track and dynamically detect hidden in-game voice chat.
+
+    Two-stage algorithm (zero VB-Cable, works dynamically on any PC / any game):
+      1. Temporarily subtract raw per-app `game_tracks` from an estimation copy `est_y` so loud
+         gunfire/SFX never drowns out calm Discord speech during alignment.
+      2. Fit & subtract every non-game `app_track` (Discord, Chrome, Spotify, ...) against `est_y`
+         in 2s overlapping chunks and subtract that exact contribution from the headset mix `out`.
+      3. Inspect the leftover residual `est_y` (audio in headset that was in NEITHER `game_tracks`
+         NOR `app_tracks`). If >= 400 ms of real voice energy remains significantly above the
+         subtraction floor, return `has_hidden_voice=True` so ClipMic auto-selects `<Game> + Voice`;
+         otherwise return `has_hidden_voice=False` so games whose per-app capture already gets
+         everything (e.g. Fortnite, CS2, Overwatch) stay on their 100%-pure per-app track.
+    """
+    out = _to_stereo_f32(system_audio)
+    n = len(out)
+    if n < 64:
+        return np.clip(out, -1.0, 1.0), False
+
+    est_y = out.copy()
+    removed_total = np.zeros_like(out)
+
+    # Stage 1: temporarily strip per-app game tracks from est_y (never from `out`!)
+    for raw_game in game_tracks:
+        g = _to_stereo_f32(raw_game, n)
+        if float(np.sum(g * g)) < 1e-7 * n:
+            continue
+        yh_g = _fit_reference_overlap_add(
+            est_y,
+            g,
+            sample_rate,
+            max_lag_ms=max_lag_ms,
+            filter_taps=filter_taps,
+            min_corr=0.06,
+        )
+        est_y -= yh_g
+        removed_total += yh_g
+
+    # Stage 2: fit non-game apps (Discord, Chrome, ...) on game-free est_y and erase from `out`
+    for raw_app in app_tracks:
+        a = _to_stereo_f32(raw_app, n)
+        if float(np.sum(a * a)) < 1e-7 * n:
+            continue
+        yh_a = _fit_reference_overlap_add(
+            est_y,
+            a,
+            sample_rate,
+            max_lag_ms=max_lag_ms,
+            filter_taps=filter_taps,
+            min_corr=0.10,
+        )
+        est_y -= yh_a
+        out -= yh_a
+        removed_total += yh_a
+
+    # Stage 3: dynamically detect whether genuine hidden in-game voice exists in `est_y`
+    win = max(1, int(round(0.2 * sample_rate)))  # 200 ms windows
+    nb = n // win
+    qualifying_blocks = 0
+    if nb >= 1:
+        extra_m = est_y[: nb * win].mean(axis=1).reshape(nb, win)
+        rem_m = removed_total[: nb * win].mean(axis=1).reshape(nb, win)
+        extra_rms = np.sqrt(np.mean(extra_m * extra_m, axis=1))
+        rem_rms = np.sqrt(np.mean(rem_m * rem_m, axis=1))
+        # Must be clearly audible (> -36.5 dBFS) AND well above the ~1-2% subtraction floor
+        hit = (extra_rms > 0.015) & (extra_rms > 0.18 * rem_rms)
+        qualifying_blocks = int(np.sum(hit))
+
+    has_hidden_voice = qualifying_blocks >= 2
+    np.clip(out, -1.0, 1.0, out=out)
+    return out, has_hidden_voice
+
+
+def subtract_reference_tracks(
+    system_audio: np.ndarray,
+    ref_tracks: list[np.ndarray],
+    sample_rate: int = CAPTURE_SAMPLE_RATE,
+    *,
+    protect_tracks: Optional[list[np.ndarray]] = None,
+    max_lag_ms: float = 500.0,
+    filter_taps: int = 11,
+    min_corr: float = 0.08,
+) -> np.ndarray:
+    """Subtract known per-app reference tracks (e.g., Discord, Chrome) from a system loopback mix."""
+    out = _to_stereo_f32(system_audio)
     n = len(out)
     if n < 64 or not ref_tracks:
         return np.clip(out, -1.0, 1.0)
 
-    taps = max(3, int(filter_taps) | 1)
-    if taps >= n // 2:
-        taps = max(3, (n // 4) | 1)
-    half = taps // 2
-    max_lag = min(n // 2, max(1, int(round(sample_rate * max_lag_ms / 1000.0))))
-    nfft = 1 << (2 * n - 1).bit_length()
-    idx_grid = np.abs(np.arange(taps)[:, None] - np.arange(taps)[None, :])
-    diag_idx = np.diag_indices(taps)
-    cc_offsets = (np.arange(taps) - half) % nfft
+    est_y = out.copy()
+    if protect_tracks:
+        for raw_p in protect_tracks:
+            p = _to_stereo_f32(raw_p, n)
+            if float(np.sum(p * p)) < 1e-7 * n:
+                continue
+            est_y -= _fit_reference_overlap_add(
+                est_y, p, sample_rate, max_lag_ms=max_lag_ms, filter_taps=filter_taps, min_corr=0.06
+            )
 
     for raw_ref in ref_tracks:
-        r_arr = np.asarray(raw_ref, dtype=np.float32)
-        if r_arr.size == 0:
+        r = _to_stereo_f32(raw_ref, n)
+        if float(np.sum(r * r)) < 1e-7 * n:
             continue
-        if r_arr.ndim == 1:
-            r_arr = np.column_stack((r_arr, r_arr))
-        elif r_arr.shape[1] == 1:
-            r_arr = np.repeat(r_arr, 2, axis=1)
-        elif r_arr.shape[1] > 2:
-            r_arr = r_arr[:, :2]
-
-        if len(r_arr) < n:
-            r = np.zeros((n, CAPTURE_CHANNELS), dtype=np.float32)
-            r[n - len(r_arr):] = r_arr
-        elif len(r_arr) > n:
-            r = r_arr[-n:]
-        else:
-            r = r_arr
-
-        y_m = out.mean(axis=1)
-        r_m = r.mean(axis=1)
-        r_energy = float(np.dot(r_m, r_m))
-        y_energy = float(np.dot(y_m, y_m))
-        if r_energy < 1e-6 * n or y_energy < 1e-8 * n:
-            continue
-
-        Y_m = np.fft.rfft(y_m, n=nfft)
-        R_m = np.fft.rfft(r_m, n=nfft)
-        xcorr = np.fft.irfft(Y_m * np.conj(R_m), n=nfft)
-        win = np.concatenate((xcorr[nfft - max_lag : nfft], xcorr[: max_lag + 1]))
-        peak_idx = int(np.argmax(np.abs(win)))
-        peak_val = float(abs(win[peak_idx]))
-        corr = peak_val / (float(np.sqrt(y_energy * r_energy)) + 1e-12)
-        if corr < min_corr:
-            continue
-
-        lag = peak_idx - max_lag
-
-        for c in range(CAPTURE_CHANNELS):
-            rc = r[:, c]
-            if lag > 0:
-                r_aligned = np.zeros(n, dtype=np.float32)
-                r_aligned[lag:] = rc[: n - lag]
-            elif lag < 0:
-                shift = -lag
-                r_aligned = np.zeros(n, dtype=np.float32)
-                r_aligned[: n - shift] = rc[shift:]
-            else:
-                r_aligned = rc
-
-            e_rc = float(np.dot(r_aligned, r_aligned))
-            yc = out[:, c]
-            e_yc = float(np.dot(yc, yc))
-            if e_rc < 1e-7 * n or e_yc < 1e-9 * n:
-                continue
-
-            R_c = np.fft.rfft(r_aligned, n=nfft)
-            Y_c = np.fft.rfft(yc, n=nfft)
-            ac = np.fft.irfft(R_c * np.conj(R_c), n=nfft)[:taps]
-            cc_full = np.fft.irfft(Y_c * np.conj(R_c), n=nfft)
-            p_vec = cc_full[cc_offsets]
-
-            A = ac[idx_grid].astype(np.float64, copy=True)
-            reg = max(1e-6, 1e-4 * float(ac[0]))
-            A[diag_idx] += reg
-            try:
-                h = np.linalg.solve(A, p_vec.astype(np.float64)).astype(np.float32)
-            except np.linalg.LinAlgError:
-                continue
-
-            y_hat = np.convolve(r_aligned, h, mode="same").astype(np.float32)
-            resid = yc - y_hat
-            if float(np.dot(resid, resid)) < e_yc:
-                out[:, c] = resid
+        yh = _fit_reference_overlap_add(
+            est_y, r, sample_rate, max_lag_ms=max_lag_ms, filter_taps=filter_taps, min_corr=min_corr
+        )
+        est_y -= yh
+        out -= yh
 
     np.clip(out, -1.0, 1.0, out=out)
     return out
@@ -2205,13 +2498,14 @@ def _compute_mini_peaks(audio_f32: np.ndarray, bins: int = 120) -> np.ndarray:
 class ChannelClip:
     key: str
     name: str
-    kind: str  # "game" | "app" | "mic" | "system"
+    kind: str  # "game_voice" | "game" | "app" | "mic" | "system"
     audio: np.ndarray  # float32 (N, 2)
     sample_rate: int
     peak_db: float
     rms_db: float
     ms_since_signal: int
     mini_peaks: np.ndarray
+    auto_select: bool = True
 
 
 class CaptureSnapshot:
@@ -2415,10 +2709,10 @@ def update_snapshot_selected_keys(src_dir: Path, selected_keys: list[str]) -> bo
 
 
 def choose_default_channels(channels: list[ChannelClip]) -> list[str]:
-    """Pre-check Clean Game+Voice if available, else detected Game channel(s), else best non-mic app."""
+    """Pre-check Clean Game+Voice when hidden voice was detected, else detected Game(s), else best non-mic app."""
     if not channels:
         return []
-    game_voice = [c.key for c in channels if c.kind == "game_voice"]
+    game_voice = [c.key for c in channels if c.kind == "game_voice" and getattr(c, "auto_select", True)]
     if game_voice:
         return [game_voice[0]]
     games = [c.key for c in channels if c.kind == "game"]
@@ -2437,10 +2731,10 @@ def choose_default_channels(channels: list[ChannelClip]) -> list[str]:
 
 
 def choose_fast_clip_channels(channels: list[ChannelClip]) -> list[str]:
-    """Pick the single best channel for Fast Clip: clean game+voice > active game > active app > system > default."""
+    """Pick the single best channel for Fast Clip: active hidden-voice game > active game > active app > system."""
     if not channels:
         return []
-    game_voice = [c for c in channels if c.kind == "game_voice"]
+    game_voice = [c for c in channels if c.kind == "game_voice" and getattr(c, "auto_select", True)]
     if game_voice:
         return [game_voice[0].key]
     games = [c for c in channels if c.kind == "game"]
@@ -3037,7 +3331,8 @@ class MultiChannelCapture:
                 )
             )
 
-        # 5. Synthesize clean "<Game> + Voice" channel by subtracting non-game apps from headset loopback
+        # 5. Synthesize clean "<Game> + Voice" channel & dynamically detect hidden in-game voice chat
+        has_hidden_voice = False
         if self._use_procloop:
             sys_ch = next((c for c in audible_channels if c.key == "__system__"), None)
             game_chs = [c for c in audible_channels if c.kind == "game"]
@@ -3045,8 +3340,12 @@ class MultiChannelCapture:
             non_sys = [c for c in audible_channels if c.key != "__system__"]
 
             if self.clean_game_voice and sys_ch is not None and game_chs:
-                ref_tracks = [c.audio for c in app_chs]
-                clean_audio = subtract_reference_tracks(sys_ch.audio, ref_tracks, CAPTURE_SAMPLE_RATE)
+                clean_audio, has_hidden_voice = extract_clean_game_voice(
+                    sys_ch.audio,
+                    [c.audio for c in app_chs],
+                    [c.audio for c in game_chs],
+                    CAPTURE_SAMPLE_RATE,
+                )
                 c_ok, c_peak, c_rms = is_channel_audible(clean_audio, "game", CAPTURE_SAMPLE_RATE)
                 if c_ok:
                     primary_game = max(game_chs, key=lambda c: (0 if 0 <= c.ms_since_signal <= 5000 else -1, c.rms_db))
@@ -3065,13 +3364,17 @@ class MultiChannelCapture:
                             rms_db=c_rms,
                             ms_since_signal=c_ms,
                             mini_peaks=_compute_mini_peaks(clean_audio, bins=120),
+                            auto_select=has_hidden_voice,
                         )
                     )
             if sys_ch is not None and non_sys:
                 audible_channels = [c for c in audible_channels if c.key != "__system__"]
 
-        # Sort neatly: Clean Game+Voice first, then Game, then Apps (by loudness), then System, then Mic last
-        order = {"game_voice": 0, "game": 1, "app": 2, "system": 3, "mic": 4}
+        # Sort neatly: put Game+Voice on top when hidden voice was detected; otherwise pure Game first
+        if has_hidden_voice:
+            order = {"game_voice": 0, "game": 1, "app": 2, "system": 3, "mic": 4}
+        else:
+            order = {"game": 0, "game_voice": 1, "app": 2, "system": 3, "mic": 4}
         audible_channels.sort(key=lambda c: (order.get(c.kind, 3), -c.rms_db, c.name.lower()))
         return CaptureSnapshot(CAPTURE_SAMPLE_RATE, audible_channels)
 

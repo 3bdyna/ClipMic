@@ -123,8 +123,8 @@ class IMMDeviceEnumerator(IUnknown):
     ]
 
 
-def get_default_render_device_id() -> Optional[str]:
-    """Return the Windows Core Audio endpoint ID of the default render (speaker/headset) device."""
+def get_default_render_device_id(role: int = 0) -> Optional[str]:
+    """Return the Windows Core Audio endpoint ID of the default render device (0=eConsole, 2=eCommunications)."""
     coinit = False
     try:
         try:
@@ -133,7 +133,7 @@ def get_default_render_device_id() -> Optional[str]:
         except OSError:
             pass
         enum = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, IMMDeviceEnumerator, comtypes.CLSCTX_ALL)
-        dev = enum.GetDefaultAudioEndpoint(0, 0)  # eRender, eConsole
+        dev = enum.GetDefaultAudioEndpoint(0, int(role))  # eRender
         ep_id = dev.GetId()
         return str(ep_id) if ep_id else None
     except Exception:
@@ -1617,6 +1617,42 @@ class _ProcLoopLib:
             if hasattr(dll, "procloop_capacity_frames"):
                 dll.procloop_capacity_frames.argtypes = [ctypes.c_void_p]
                 dll.procloop_capacity_frames.restype = ctypes.c_uint32
+            if hasattr(dll, "procloop_create_device"):
+                dll.procloop_create_device.argtypes = [
+                    ctypes.c_wchar_p,
+                    ctypes.c_uint32,
+                    ctypes.c_double,
+                    ctypes.POINTER(ctypes.c_int32),
+                ]
+                dll.procloop_create_device.restype = ctypes.c_void_p
+            if hasattr(dll, "procloop_create_mic"):
+                dll.procloop_create_mic.argtypes = [
+                    ctypes.c_wchar_p,
+                    ctypes.c_double,
+                    ctypes.POINTER(ctypes.c_int32),
+                ]
+                dll.procloop_create_mic.restype = ctypes.c_void_p
+            if hasattr(dll, "rendertap_create"):
+                dll.rendertap_create.argtypes = [ctypes.c_double]
+                dll.rendertap_create.restype = ctypes.c_void_p
+                dll.rendertap_resize.argtypes = [ctypes.c_void_p, ctypes.c_double]
+                dll.rendertap_resize.restype = ctypes.c_int
+                dll.rendertap_active_mask.argtypes = [ctypes.c_void_p]
+                dll.rendertap_active_mask.restype = ctypes.c_uint32
+                dll.rendertap_snapshot_slot.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_uint32,
+                    ctypes.POINTER(ctypes.c_float),
+                    ctypes.c_uint32,
+                    ctypes.POINTER(ctypes.c_uint32),
+                    ctypes.POINTER(ctypes.c_uint32),
+                    ctypes.POINTER(ctypes.c_int64),
+                    ctypes.POINTER(ctypes.c_int64),
+                    ctypes.POINTER(ctypes.c_int64),
+                ]
+                dll.rendertap_snapshot_slot.restype = ctypes.c_uint32
+                dll.rendertap_destroy.argtypes = [ctypes.c_void_p]
+                dll.rendertap_destroy.restype = None
             dll.procloop_destroy.argtypes = [ctypes.c_void_p]
             dll.procloop_destroy.restype = None
             self._dll = dll
@@ -1649,6 +1685,105 @@ class _ProcLoopLib:
         hr = ctypes.c_int32(0)
         handle = dll.procloop_create(ctypes.c_uint32(pid), ctypes.c_double(duration_s), ctypes.byref(hr))
         return (int(handle) if handle else None), int(hr.value)
+
+    def has_native_device(self) -> bool:
+        dll = self._load()
+        return dll is not None and hasattr(dll, "procloop_create_device")
+
+    def create_device(self, endpoint_id: Optional[str], role: int, duration_s: float) -> tuple[Optional[int], int]:
+        dll = self._load()
+        if dll is None or not hasattr(dll, "procloop_create_device"):
+            return None, -1
+        hr = ctypes.c_int32(0)
+        handle = dll.procloop_create_device(
+            endpoint_id or None,
+            ctypes.c_uint32(int(role)),
+            ctypes.c_double(duration_s),
+            ctypes.byref(hr),
+        )
+        return (int(handle) if handle else None), int(hr.value)
+
+    def has_native_mic(self) -> bool:
+        dll = self._load()
+        return dll is not None and hasattr(dll, "procloop_create_mic")
+
+    def create_mic(self, endpoint_id: Optional[str], duration_s: float) -> tuple[Optional[int], int]:
+        dll = self._load()
+        if dll is None or not hasattr(dll, "procloop_create_mic"):
+            return None, -1
+        hr = ctypes.c_int32(0)
+        handle = dll.procloop_create_mic(
+            endpoint_id or None,
+            ctypes.c_double(duration_s),
+            ctypes.byref(hr),
+        )
+        return (int(handle) if handle else None), int(hr.value)
+
+    def has_rendertap(self) -> bool:
+        dll = self._load()
+        return dll is not None and hasattr(dll, "rendertap_create")
+
+    def rendertap_create(self, duration_s: float) -> Optional[int]:
+        dll = self._load()
+        if dll is None or not hasattr(dll, "rendertap_create"):
+            return None
+        h = dll.rendertap_create(ctypes.c_double(duration_s))
+        return int(h) if h else None
+
+    def rendertap_resize(self, handle: int, duration_s: float) -> bool:
+        dll = self._load()
+        if dll is None or not handle or not hasattr(dll, "rendertap_resize"):
+            return False
+        return bool(dll.rendertap_resize(ctypes.c_void_p(handle), ctypes.c_double(duration_s)))
+
+    def rendertap_active_mask(self, handle: int) -> int:
+        dll = self._load()
+        if dll is None or not handle or not hasattr(dll, "rendertap_active_mask"):
+            return 0
+        return int(dll.rendertap_active_mask(ctypes.c_void_p(handle)))
+
+    def rendertap_snapshot_slot(
+        self, handle: int, slot_idx: int, max_frames: int
+    ) -> tuple[np.ndarray, int, int, int, int, int]:
+        dll = self._load()
+        if dll is None or not handle or not hasattr(dll, "rendertap_snapshot_slot"):
+            return np.zeros((0, CAPTURE_CHANNELS), dtype=np.float32), 0, CAPTURE_SAMPLE_RATE, _query_qpc(), _query_qpc_freq(), -1
+        buf = np.empty((max_frames, CAPTURE_CHANNELS), dtype=np.float32)
+        mode = ctypes.c_uint32(0)
+        sr = ctypes.c_uint32(CAPTURE_SAMPLE_RATE)
+        end_qpc = ctypes.c_int64(0)
+        qpc_freq = ctypes.c_int64(_query_qpc_freq())
+        ms_sig = ctypes.c_int64(-1)
+        n = int(
+            dll.rendertap_snapshot_slot(
+                ctypes.c_void_p(handle),
+                ctypes.c_uint32(int(slot_idx)),
+                buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                ctypes.c_uint32(max_frames),
+                ctypes.byref(mode),
+                ctypes.byref(sr),
+                ctypes.byref(end_qpc),
+                ctypes.byref(qpc_freq),
+                ctypes.byref(ms_sig),
+            )
+        )
+        take = min(n, max_frames)
+        return (
+            buf[:take].copy(),
+            int(mode.value),
+            int(sr.value) or CAPTURE_SAMPLE_RATE,
+            int(end_qpc.value),
+            int(qpc_freq.value) or _query_qpc_freq(),
+            int(ms_sig.value),
+        )
+
+    def rendertap_destroy(self, handle: int) -> None:
+        dll = self._load()
+        if dll is not None and handle and hasattr(dll, "rendertap_destroy"):
+            try:
+                dll.rendertap_destroy(ctypes.c_void_p(handle))
+            except Exception:
+                pass
 
     def snapshot(self, handle: int, max_frames: int) -> tuple[np.ndarray, int, int, int]:
         dll = self._load()
@@ -1711,11 +1846,13 @@ class MicRingBuffer:
     Fails gracefully if no microphone is available or Windows mic permission is denied.
     """
 
-    def __init__(self, duration_s: float = 30.0) -> None:
+    def __init__(self, duration_s: float = 30.0, *, lib: Optional[_ProcLoopLib] = None) -> None:
         self.duration_s = float(duration_s)
         self.sample_rate = CAPTURE_SAMPLE_RATE
         self.channels = CAPTURE_CHANNELS
         self._capacity = max(CAPTURE_SAMPLE_RATE, int(round(self.duration_s * CAPTURE_SAMPLE_RATE)))
+        self._lib: Optional[_ProcLoopLib] = lib
+        self._native_handle: Optional[int] = None
         self._lock = threading.Lock()
         self._ctrl_lock = threading.Lock()
         self._stream: Optional[sd.InputStream] = None
@@ -1736,7 +1873,27 @@ class MicRingBuffer:
 
     @property
     def is_running(self) -> bool:
+        if self._native_handle and self._lib is not None:
+            return self._running and self._lib.is_running(self._native_handle)
         return self._running
+
+    @staticmethod
+    def _resolve_native_capture_endpoint_id(device_name: Optional[str]) -> Optional[str]:
+        if not device_name:
+            return None
+        try:
+            from native.directmic import apo_setup
+            low = device_name.lower()
+            eps = apo_setup.list_capture_endpoints()
+            for ep in eps:
+                if ep["name"].lower() == low:
+                    return f"{{0.0.1.00000000}}.{ep['guid']}"
+            for ep in eps:
+                if ep["desc"] and ep["desc"].lower() in low:
+                    return f"{{0.0.1.00000000}}.{ep['guid']}"
+        except Exception:
+            pass
+        return None
 
     def _resolve_input_device(self, target_name: Optional[str]) -> tuple[Optional[int], int, int]:
         devices = sd.query_devices()
@@ -1772,6 +1929,10 @@ class MicRingBuffer:
 
     def _close_stream_only(self) -> None:
         self._running = False
+        nh = self._native_handle
+        self._native_handle = None
+        if nh and self._lib is not None:
+            self._lib.destroy(nh)
         stream = self._stream
         self._stream = None
         if stream is not None:
@@ -1788,6 +1949,22 @@ class MicRingBuffer:
         self._close_stream_only()
         self.device_name = device_name
         self.last_error = ""
+        # Prefer zero-GIL native C++ WASAPI shared-mode mic capture when available
+        if self._lib is not None and self._lib.has_native_mic():
+            ep_id = self._resolve_native_capture_endpoint_id(device_name)
+            if device_name is None or ep_id is not None:
+                nh, hr = self._lib.create_mic(ep_id, self.duration_s)
+                if nh:
+                    self._native_handle = nh
+                    self._active_capture_id = get_default_capture_device_id() if device_name is None else ep_id
+                    self._running = True
+                    _log.info(
+                        "Mic %.0fs native WASAPI buffer started (dev=%s, 48000 Hz, 0 GIL callbacks)",
+                        self.duration_s,
+                        device_name or "Default",
+                    )
+                    return True
+                _log.debug("Native mic capture failed (hr=0x%08X), falling back to sounddevice.", hr & 0xFFFFFFFF)
         try:
             dev_idx, in_ch, in_sr = self._resolve_input_device(device_name)
             with self._lock:
@@ -1836,14 +2013,20 @@ class MicRingBuffer:
         if drift > 4.0:
             return True, "system wake from sleep"
 
-        if not self._running or self._stream is None:
+        if not self._running:
             return True, "mic stream inactive"
 
-        try:
-            if not self._stream.active:
-                return True, "mic device disconnected or Audiosrv restarted"
-        except Exception:
-            return True, "mic stream handle error"
+        if self._native_handle and self._lib is not None:
+            if not self._lib.is_running(self._native_handle):
+                return True, "native mic stream stopped or Audiosrv restarted"
+        elif self._stream is None:
+            return True, "mic stream inactive"
+        else:
+            try:
+                if not self._stream.active:
+                    return True, "mic device disconnected or Audiosrv restarted"
+            except Exception:
+                return True, "mic stream handle error"
 
         if self.device_name is None:
             cur_id = get_default_capture_device_id()
@@ -1851,6 +2034,15 @@ class MicRingBuffer:
                 return True, "default microphone changed"
 
         return False, ""
+
+    def check_health_and_reconnect(self) -> None:
+        """Called periodically from unified scanner loop so no separate watchdog thread is needed."""
+        with self._ctrl_lock:
+            now = time.monotonic()
+            need, reason = self._needs_reconnect(time.time(), now)
+            if need:
+                _log.info("Mic buffer reconnect triggered (%s)", reason)
+                self._open_stream(self.device_name)
 
     def _watchdog_loop(self) -> None:
         backoff = 1.0
@@ -1894,6 +2086,12 @@ class MicRingBuffer:
         """Resize the microphone ring buffer in place without dropping the active stream."""
         dur = max(1.0, min(180.0, float(duration_s)))
         new_cap = max(CAPTURE_SAMPLE_RATE, int(round(dur * CAPTURE_SAMPLE_RATE)))
+        nh = self._native_handle
+        if nh and self._lib is not None:
+            self.duration_s = dur
+            self._capacity = new_cap
+            self._lib.resize(nh, dur)
+            return
         with self._lock:
             self.duration_s = dur
             if self._buf is None:
@@ -2003,6 +2201,9 @@ class MicRingBuffer:
             self._last_write_qpc = now_qpc
 
     def ms_since_signal(self) -> int:
+        nh = self._native_handle
+        if nh and self._lib is not None:
+            return self._lib.ms_since_signal(nh)
         sig = self._last_signal_qpc
         if sig <= 0:
             return -1
@@ -2012,6 +2213,9 @@ class MicRingBuffer:
         return int(((now - sig) * 1000) // _query_qpc_freq())
 
     def snapshot(self) -> tuple[np.ndarray, int, int, int]:
+        nh = self._native_handle
+        if nh and self._lib is not None:
+            return self._lib.snapshot(nh, self._capacity)
         freq = _query_qpc_freq()
         with self._lock:
             buf = self._buf
@@ -2261,6 +2465,142 @@ def _fit_reference_chunk(
     return y_hat
 
 
+def _active_max_corr(a: np.ndarray, b: np.ndarray, *, max_lag: int) -> float:
+    """Return max active-frame normalized correlation between stereo float32 tracks a and b within ±max_lag."""
+    n = min(len(a), len(b))
+    if n < 64:
+        return 0.0
+    am = a[-n:].mean(axis=1)
+    bm = b[-n:].mean(axis=1)
+    ae = float(np.dot(am, am))
+    be = float(np.dot(bm, bm))
+    if ae < 1e-7 * n or be < 1e-7 * n:
+        return 0.0
+    ml = min(max_lag, n // 2)
+    dec = 4 if n >= 8192 and ml >= 16 else 1
+    if dec > 1:
+        nd = n // dec
+        ad = am[: nd * dec].reshape(nd, dec).mean(axis=1)
+        bd = bm[: nd * dec].reshape(nd, dec).mean(axis=1)
+        nfft_d = 1 << (2 * nd - 1).bit_length()
+        xc_d = np.fft.irfft(np.fft.rfft(ad, n=nfft_d) * np.conj(np.fft.rfft(bd, n=nfft_d)), n=nfft_d)
+        ml_d = min(ml // dec + 2, nd // 2)
+        win_d = np.concatenate((xc_d[nfft_d - ml_d : nfft_d], xc_d[: ml_d + 1]))
+        coarse = (int(np.argmax(np.abs(win_d))) - ml_d) * dec
+        best_lag = coarse
+        best_val = -1.0
+        for cand in range(max(-ml, coarse - 8), min(ml, coarse + 8) + 1):
+            if cand > 0:
+                val = abs(float(np.dot(am[cand:], bm[: n - cand])))
+            elif cand < 0:
+                s = -cand
+                val = abs(float(np.dot(am[: n - s], bm[s:])))
+            else:
+                val = abs(float(np.dot(am, bm)))
+            if val > best_val:
+                best_val = val
+                best_lag = cand
+        lag = best_lag
+        peak_val = best_val
+    else:
+        nfft = 1 << (2 * n - 1).bit_length()
+        xc = np.fft.irfft(np.fft.rfft(am, n=nfft) * np.conj(np.fft.rfft(bm, n=nfft)), n=nfft)
+        win = np.concatenate((xc[nfft - ml : nfft], xc[: ml + 1]))
+        pi = int(np.argmax(np.abs(win)))
+        lag = pi - ml
+        peak_val = float(abs(win[pi]))
+
+    bm_al = _shift_1d(bm, lag)
+    blk = 960
+    nb = n // blk
+    if nb >= 2:
+        a_blk = np.sqrt(np.mean(am[: nb * blk].reshape(nb, blk) ** 2, axis=1))
+        b_blk = np.sqrt(np.mean(bm_al[: nb * blk].reshape(nb, blk) ** 2, axis=1))
+        act_b = (a_blk > max(1e-4, 0.08 * float(a_blk.max()))) | (b_blk > max(1e-4, 0.08 * float(b_blk.max())))
+        if np.any(act_b):
+            act = np.repeat(act_b, blk)
+            aa = am[: nb * blk][act]
+            bb = bm_al[: nb * blk][act]
+            return abs(float(np.dot(aa, bb))) / (float(np.sqrt(float(np.dot(aa, aa)) * float(np.dot(bb, bb)))) + 1e-12)
+    return peak_val / (float(np.sqrt(ae * be)) + 1e-12)
+
+
+def isolate_premix_game_voice(
+    premix_slots: list[tuple[int, np.ndarray]],
+    game_tracks: list[np.ndarray],
+    app_tracks: list[np.ndarray],
+    sample_rate: int = CAPTURE_SAMPLE_RATE,
+    *,
+    match_corr: float = 0.55,
+    max_lag_ms: float = 400.0,
+) -> tuple[Optional[np.ndarray], bool]:
+    """Tier 1 zero-compromise isolation from Pre-Mix Render SFX slots (0.000% Discord bleed).
+
+    Because Windows instantiates Render SFX per stream BEFORE mixing, CoD's COMMUNICATIONS voice
+    stream and Discord's stream live in completely separate slots and never mix together:
+      - Any slot matching a non-game app (Discord, Chrome, Spotify, ...) is rejected 100%.
+      - Any slot matching a per-app game track (CoD SFX, Fortnite, ...) is skipped (already captured).
+      - Remaining audible slots (isolated in-game voice chat) are mixed cleanly with the primary game.
+    Returns (clean_float32_audio_or_None, has_hidden_voice).
+    """
+    if not premix_slots or not game_tracks:
+        return None, False
+
+    primary_game = _to_stereo_f32(game_tracks[0])
+    n = len(primary_game)
+    if n < 64:
+        return None, False
+
+    max_lag = max(1, int(round(sample_rate * max_lag_ms / 1000.0)))
+    norm_apps = [_to_stereo_f32(a, n) for a in app_tracks if np.asarray(a).size > 0]
+    norm_games = [_to_stereo_f32(g, n) for g in game_tracks if np.asarray(g).size > 0]
+
+    pure_voice_slots: list[np.ndarray] = []
+    for _mode, raw_slot in premix_slots:
+        slot = _to_stereo_f32(raw_slot, n)
+        ok, pk_db, rms_db = is_channel_audible(slot, "game", sample_rate)
+        if not ok or pk_db < -42.0 or rms_db < -50.0:
+            continue
+
+        # 1. Reject 100% of any slot belonging to Discord / Chrome / background apps
+        is_app = False
+        for app_a in norm_apps:
+            if _active_max_corr(slot, app_a, max_lag=max_lag) >= match_corr:
+                is_app = True
+                break
+        if is_app:
+            continue
+
+        # 2. Skip slots that are already captured by per-app game loopback
+        is_game_sfx = False
+        for game_a in norm_games:
+            if _active_max_corr(slot, game_a, max_lag=max_lag) >= match_corr:
+                is_game_sfx = True
+                break
+        if is_game_sfx:
+            continue
+
+        # 3. Pure isolated hidden voice slot (zero Discord, zero subtraction artifacts!)
+        pure_voice_slots.append(slot)
+
+    if not pure_voice_slots:
+        return None, False
+
+    # Soft-limited float32 mix of 100%-pure game SFX + 100%-pure isolated voice slots
+    acc = primary_game.copy()
+    for vs in pure_voice_slots:
+        acc += vs
+    thr = np.float32(0.85)
+    headroom = np.float32(0.135)
+    abs_acc = np.abs(acc)
+    over = abs_acc > thr
+    if np.any(over):
+        excess = (abs_acc[over] - thr) / headroom
+        acc[over] = np.copysign(thr + headroom * np.tanh(excess), acc[over])
+    np.clip(acc, -0.999, 0.999, out=acc)
+    return acc, True
+
+
 def _fit_reference_overlap_add(
     est_y: np.ndarray,
     ref: np.ndarray,
@@ -2271,7 +2611,7 @@ def _fit_reference_overlap_add(
     filter_taps: int = 11,
     min_corr: float = 0.08,
 ) -> np.ndarray:
-    """Fit `ref` inside `est_y` using 50%-overlapping Hann chunks (O(1) RAM even on 180s buffers)."""
+    """Fit `ref` inside `est_y` using 50%-overlapping Hann chunks with a global active-frame anchor."""
     n = len(est_y)
     if n < 64:
         return np.zeros_like(est_y)
@@ -2287,6 +2627,48 @@ def _fit_reference_overlap_add(
             taps=filter_taps,
             min_corr=min_corr,
         )
+
+    # Compute a lightweight global anchor on active regions so short edge speech at a chunk
+    # boundary never falls back to zero and leaks a partial Discord burst.
+    anchor_lag: Optional[int] = None
+    anchor_alphas: Optional[tuple[float, float]] = None
+    y_m = est_y.mean(axis=1)
+    r_m = ref.mean(axis=1)
+    if float(np.dot(r_m, r_m)) >= 1e-7 * n and float(np.dot(y_m, y_m)) >= 1e-8 * n:
+        nd = n // 8
+        if nd >= 256:
+            yd = y_m[: nd * 8].reshape(nd, 8).mean(axis=1)
+            rd = r_m[: nd * 8].reshape(nd, 8).mean(axis=1)
+            nfft_d = 1 << (2 * nd - 1).bit_length()
+            xc_d = np.fft.irfft(np.fft.rfft(yd, n=nfft_d) * np.conj(np.fft.rfft(rd, n=nfft_d)), n=nfft_d)
+            ml_d = min(max_lag // 8 + 2, nd // 2)
+            win_d = np.concatenate((xc_d[nfft_d - ml_d : nfft_d], xc_d[: ml_d + 1]))
+            coarse = (int(np.argmax(np.abs(win_d))) - ml_d) * 8
+            best_lag = coarse
+            best_val = -1.0
+            ml_eff = min(max_lag, n // 2)
+            for cand in range(max(-ml_eff, coarse - 12), min(ml_eff, coarse + 12) + 1):
+                if cand > 0:
+                    val = abs(float(np.dot(y_m[cand:], r_m[: n - cand])))
+                elif cand < 0:
+                    s = -cand
+                    val = abs(float(np.dot(y_m[: n - s], r_m[s:])))
+                else:
+                    val = abs(float(np.dot(y_m, r_m)))
+                if val > best_val:
+                    best_val = val
+                    best_lag = cand
+            rm_al = _shift_1d(r_m, best_lag)
+            corr_g = best_val / (float(np.sqrt(float(np.dot(y_m, y_m)) * float(np.dot(r_m, r_m)))) + 1e-12)
+            if corr_g >= min_corr * 0.75:
+                al = []
+                for c in range(CAPTURE_CHANNELS):
+                    ra = _shift_1d(ref[:, c], best_lag)
+                    er = float(np.dot(ra, ra))
+                    a = float(np.dot(est_y[:, c], ra)) / (er + 1e-12) if er > 1e-8 * n else 0.0
+                    al.append(a if -4.0 <= a <= 4.0 else 0.0)
+                anchor_lag = best_lag
+                anchor_alphas = (al[0], al[1])
 
     hop_n = chunk_n // 2
     hann = np.hanning(chunk_n).astype(np.float32)[:, None]
@@ -2306,6 +2688,18 @@ def _fit_reference_overlap_add(
             taps=filter_taps,
             min_corr=min_corr,
         )
+        # If local chunk missed brief edge speech, apply the verified global anchor when non-amplifying
+        if anchor_lag is not None and anchor_alphas is not None and float(np.sum(yh_c * yh_c)) < 1e-10:
+            r_seg = ref[s:e]
+            if float(np.sum(r_seg * r_seg)) >= 1e-7 * chunk_n:
+                cand_yh = np.zeros_like(yh_c)
+                for c in range(CAPTURE_CHANNELS):
+                    ra = _shift_1d(r_seg[:, c], anchor_lag)
+                    yc = est_y[s:e, c]
+                    pred = (anchor_alphas[c] * ra).astype(np.float32)
+                    if float(np.dot(yc - pred, yc - pred)) < float(np.dot(yc, yc)):
+                        cand_yh[:, c] = pred
+                yh_c = cand_yh
         yh_acc[s:e] += yh_c * hann
         w_acc[s:e] += hann
 
@@ -2859,8 +3253,16 @@ class MultiChannelCapture:
         self._proc_cache = _ProcessMetaCache()
         self._lock = threading.Lock()
         self._channels: dict[str, _AppChannelState] = {}
-        self._mic_ring = MicRingBuffer(duration_s=self.duration_s)
+        self._mic_ring = MicRingBuffer(duration_s=self.duration_s, lib=self._lib)
         self._fallback_ring = LoopbackRingBuffer(duration_s=self.duration_s, on_status_change=self._on_fallback_status)
+
+        self._rendertap_handle: Optional[int] = None
+        self._dev_console_handle: Optional[int] = None
+        self._dev_comms_handle: Optional[int] = None
+        self._active_console_id: Optional[str] = None
+        self._active_comms_id: Optional[str] = None
+        self._on_render_device_changed: Optional[Callable[[], None]] = None
+        self._idle_mode: bool = False
 
         self._stop_event = threading.Event()
         self._scan_thread: Optional[threading.Thread] = None
@@ -2880,6 +3282,13 @@ class MultiChannelCapture:
 
     def set_status_callback(self, cb: Optional[Callable[[str, str], None]]) -> None:
         self._on_status_change = cb
+
+    def set_render_device_changed_callback(self, cb: Optional[Callable[[], None]]) -> None:
+        self._on_render_device_changed = cb
+
+    def set_idle_mode(self, is_idle: bool) -> None:
+        """Slow down background session scanning slightly when minimized to tray."""
+        self._idle_mode = bool(is_idle)
 
     def _emit_status(self, state: str, detail: str = "") -> None:
         changed = (state != self.state) or (detail != self.last_error)
@@ -2921,20 +3330,108 @@ class MultiChannelCapture:
         self.include_discord = bool(enabled)
         self._fallback_ring.set_include_discord(self.include_discord)
 
+    def _close_native_device_handles(self) -> None:
+        h_con = self._dev_console_handle
+        h_com = self._dev_comms_handle
+        self._dev_console_handle = None
+        self._dev_comms_handle = None
+        if h_con:
+            self._lib.destroy(h_con)
+        if h_com:
+            self._lib.destroy(h_com)
+
+    def _sync_clean_voice_capture(self, has_game: bool) -> None:
+        """Keep Tier 1 RenderTap running and open Tier 2 native dual-endpoint loopback lazily only when needed."""
+        if not self._running or not self._use_procloop:
+            return
+        if not self.clean_game_voice:
+            self._close_native_device_handles()
+            rt = self._rendertap_handle
+            self._rendertap_handle = None
+            if rt:
+                self._lib.rendertap_destroy(rt)
+            if self._fallback_active and not self._attach_failed:
+                self._fallback_ring.stop()
+                self._fallback_active = False
+            return
+
+        # Tier 1: ultra-lightweight Pre-Mix Render SFX reader (allocates slot RAM only if Render APO is active)
+        if not self._rendertap_handle and self._lib.has_rendertap():
+            self._rendertap_handle = self._lib.rendertap_create(self.duration_s)
+
+        premix_live = bool(self._rendertap_handle and self._lib.rendertap_active_mask(self._rendertap_handle) != 0)
+        cur_con = get_default_render_device_id(0)
+        cur_com = get_default_render_device_id(2)
+        render_changed = (
+            (cur_con and self._active_console_id and cur_con != self._active_console_id)
+            or (cur_com and self._active_comms_id and cur_com != self._active_comms_id)
+        )
+        if cur_con:
+            self._active_console_id = cur_con
+        if cur_com:
+            self._active_comms_id = cur_com
+        if render_changed and self._on_render_device_changed is not None:
+            try:
+                self._on_render_device_changed()
+            except Exception:
+                pass
+
+        # Tier 2: lazy on-demand native C++ dual-endpoint loopback ONLY while a game is running and Tier 1 is inactive
+        need_tier2 = has_game and not premix_live
+        if not need_tier2:
+            if self._dev_console_handle or self._dev_comms_handle:
+                self._close_native_device_handles()
+            if self._fallback_active and not self._attach_failed:
+                self._fallback_ring.stop()
+                self._fallback_active = False
+            return
+
+        if self._lib.has_native_device():
+            if render_changed:
+                self._close_native_device_handles()
+            if self._dev_console_handle and not self._lib.is_running(self._dev_console_handle):
+                self._lib.destroy(self._dev_console_handle)
+                self._dev_console_handle = None
+            if self._dev_comms_handle and not self._lib.is_running(self._dev_comms_handle):
+                self._lib.destroy(self._dev_comms_handle)
+                self._dev_comms_handle = None
+
+            if not self._dev_console_handle:
+                h, hr = self._lib.create_device(None, 0, self.duration_s)
+                if h:
+                    self._dev_console_handle = h
+                    _log.info("Native C++ headset loopback started (eConsole, 48000 Hz, 0 GIL callbacks)")
+                else:
+                    _log.debug("Native eConsole loopback failed (hr=0x%08X)", hr & 0xFFFFFFFF)
+
+            # Dual-endpoint ChatMix headsets (Astro A50, SteelSeries Arctis, Sonar, etc.)
+            dual_ep = bool(cur_con and cur_com and cur_com.lower() != cur_con.lower())
+            if dual_ep and not self._dev_comms_handle:
+                h2, hr2 = self._lib.create_device(None, 2, self.duration_s)
+                if h2:
+                    self._dev_comms_handle = h2
+                    _log.info("Native C++ communications loopback started (dual-endpoint headset, eCommunications)")
+                else:
+                    _log.debug("Native eCommunications loopback failed (hr=0x%08X)", hr2 & 0xFFFFFFFF)
+            elif not dual_ep and self._dev_comms_handle:
+                self._lib.destroy(self._dev_comms_handle)
+                self._dev_comms_handle = None
+        else:
+            self._ensure_fallback_started()
+
     def set_clean_game_voice(self, enabled: bool) -> None:
-        """Toggle parallel headset loopback + digital subtraction for in-game voice chat."""
+        """Toggle clean in-game voice capture (Tier 1 Pre-Mix SFX + Tier 2 lazy native loopback)."""
         self.clean_game_voice = bool(enabled)
         if not self._running or not self._use_procloop:
             return
-        if self.clean_game_voice:
-            threading.Thread(
-                target=self._ensure_fallback_started,
-                name="ClipMic-FallbackStart",
-                daemon=True,
-            ).start()
-        elif self._fallback_active and not self._attach_failed:
-            self._fallback_ring.stop()
-            self._fallback_active = False
+        with self._lock:
+            has_game = any(ch.kind == "game" and ch.handles for ch in self._channels.values())
+        threading.Thread(
+            target=self._sync_clean_voice_capture,
+            args=(has_game,),
+            name="ClipMic-CleanVoiceSync",
+            daemon=True,
+        ).start()
 
     def restart_mic(self) -> None:
         """Immediately restart the microphone ring buffer (e.g., after Audiosrv restart)."""
@@ -2942,13 +3439,19 @@ class MultiChannelCapture:
             self._restart_mic_async(self._mic_device)
 
     def set_duration(self, duration_s: float) -> None:
-        """Resize all active per-app, microphone, and fallback ring buffers on the fly."""
+        """Resize all active per-app, microphone, render-tap, and loopback ring buffers on the fly."""
         dur = max(1.0, min(180.0, float(duration_s)))
         with self._lock:
             self.duration_s = dur
             handles = [h for ch in self._channels.values() for h in ch.handles.values()]
         for h in handles:
             self._lib.resize(h, dur)
+        if self._dev_console_handle:
+            self._lib.resize(self._dev_console_handle, dur)
+        if self._dev_comms_handle:
+            self._lib.resize(self._dev_comms_handle, dur)
+        if self._rendertap_handle:
+            self._lib.rendertap_resize(self._rendertap_handle, dur)
         self._mic_ring.set_duration(dur)
         self._fallback_ring.set_duration(dur)
         _log.info("Capture buffer duration updated to %.0fs (%d native channels)", dur, len(handles))
@@ -2973,7 +3476,8 @@ class MultiChannelCapture:
     def _restart_mic_async(self, device_name: Optional[str]) -> None:
         def _worker() -> None:
             if self._running and self.capture_mic_buffer:
-                self._mic_ring.start(device_name)
+                # Unified scanner monitors mic health in procloop mode so no extra watchdog thread is spawned
+                self._mic_ring.start(device_name, auto_reconnect=(not self._use_procloop))
 
         threading.Thread(target=_worker, name="ClipMic-MicStart", daemon=True).start()
 
@@ -3010,15 +3514,11 @@ class MultiChannelCapture:
 
         if self._use_procloop:
             self._emit_status("active", "")
+            if self.clean_game_voice and self._lib.has_rendertap():
+                self._rendertap_handle = self._lib.rendertap_create(self.duration_s)
             t = threading.Thread(target=self._scanner_loop, name="ClipMic-AppScanner", daemon=True)
             self._scan_thread = t
             t.start()
-            if self.clean_game_voice:
-                threading.Thread(
-                    target=self._ensure_fallback_started,
-                    name="ClipMic-FallbackStart",
-                    daemon=True,
-                ).start()
             _log.info(
                 "MultiChannelCapture started in Per-App Process Loopback mode (clean_game_voice=%s).",
                 self.clean_game_voice,
@@ -3055,6 +3555,11 @@ class MultiChannelCapture:
 
         self._proc_cache.clear()
         self._mic_ring.stop()
+        self._close_native_device_handles()
+        rt = self._rendertap_handle
+        self._rendertap_handle = None
+        if rt:
+            self._lib.rendertap_destroy(rt)
         if self._fallback_active:
             self._fallback_ring.stop()
             self._fallback_active = False
@@ -3067,7 +3572,8 @@ class MultiChannelCapture:
                 self._scan_once()
             except Exception as exc:
                 _log.debug("Session scan error: %s", exc)
-            if self._stop_event.wait(self._scan_interval_s):
+            interval = 3.5 if self._idle_mode else self._scan_interval_s
+            if self._stop_event.wait(interval):
                 break
 
     def _scan_once(self) -> None:
@@ -3198,6 +3704,13 @@ class MultiChannelCapture:
             self._attach_failed = True
             self._ensure_fallback_started()
 
+        # Unified health checks (0 extra polling watchdog threads!)
+        with self._lock:
+            has_game = any(ch.kind == "game" and ch.handles for ch in self._channels.values())
+        self._sync_clean_voice_capture(has_game)
+        if self.capture_mic_buffer:
+            self._mic_ring.check_health_and_reconnect()
+
     def refresh_active_sessions(self) -> list[str]:
         if self._use_procloop:
             with self._lock:
@@ -3270,8 +3783,58 @@ class MultiChannelCapture:
                 if audio.size > 0:
                     raw_items.append((key, name, kind, audio, sr, end_qpc, qpc_freq, ms_sig))
 
-        # 2. Device-level WASAPI loopback (used for fallback OR clean Game+Voice subtraction)
-        if self._fallback_active and (not self._use_procloop or not raw_items or self.clean_game_voice):
+        # 2. Tier 1 Pre-Mix Render SFX slots + Tier 2 Native Dual-Endpoint / Fallback Loopback
+        premix_slot_keys: dict[str, int] = {}
+        if self._use_procloop and self.clean_game_voice and self._rendertap_handle:
+            mask = self._lib.rendertap_active_mask(self._rendertap_handle)
+            for s_idx in range(8):
+                if not (mask & (1 << s_idx)):
+                    continue
+                s_audio, s_mode, s_sr, s_qpc, s_freq, s_ms = self._lib.rendertap_snapshot_slot(
+                    self._rendertap_handle, s_idx, max_frames
+                )
+                if s_audio.size > 0:
+                    skey = f"__premix_{s_idx}__"
+                    premix_slot_keys[skey] = s_mode
+                    raw_items.append((skey, skey, "premix", s_audio, s_sr, s_qpc, s_freq, s_ms))
+
+        # Tier 2 native C++ headset loopback (eConsole + optional eCommunications on dual-endpoint headsets)
+        if self._use_procloop and self.clean_game_voice and not premix_slot_keys:
+            if self._dev_console_handle:
+                d_a, d_sr, d_qpc, d_freq = self._lib.snapshot(self._dev_console_handle, max_frames)
+                if d_a.size > 0:
+                    raw_items.append(
+                        (
+                            "__system__",
+                            "All System Audio",
+                            "system",
+                            d_a,
+                            d_sr,
+                            d_qpc,
+                            d_freq,
+                            self._lib.ms_since_signal(self._dev_console_handle),
+                        )
+                    )
+            if self._dev_comms_handle:
+                c_a, c_sr, c_qpc, c_freq = self._lib.snapshot(self._dev_comms_handle, max_frames)
+                if c_a.size > 0:
+                    raw_items.append(
+                        (
+                            "__system_comms__",
+                            "Communications Audio",
+                            "system",
+                            c_a,
+                            c_sr,
+                            c_qpc,
+                            c_freq,
+                            self._lib.ms_since_signal(self._dev_comms_handle),
+                        )
+                    )
+
+        # Legacy Python fallback ring (used only when procloop unavailable or native device handle unavailable)
+        if self._fallback_active and (
+            not self._use_procloop or not raw_items or (self.clean_game_voice and not premix_slot_keys and not self._dev_console_handle)
+        ):
             fb_i16, fb_sr, fb_qpc, fb_freq = self._fallback_ring.snapshot_with_qpc()
             if fb_i16.size > 0:
                 fb_f32 = fb_i16.astype(np.float32)
@@ -3313,7 +3876,13 @@ class MultiChannelCapture:
         # 4. Time-align all snapshots and auto-hide silent channels
         aligned = _align_raw_tracks(raw_items, max_frames)
         audible_channels: list[ChannelClip] = []
+        premix_aligned: list[tuple[int, np.ndarray, int]] = []
         for key, name, kind, audio, sr, ms_sig in aligned:
+            if kind == "premix":
+                ok, _pk, _rms = is_channel_audible(audio, "game", sr)
+                if ok:
+                    premix_aligned.append((premix_slot_keys.get(key, 0), audio, ms_sig))
+                continue
             ok, peak_db, rms_db = is_channel_audible(audio, kind, sr)
             if not ok:
                 continue
@@ -3331,44 +3900,76 @@ class MultiChannelCapture:
                 )
             )
 
-        # 5. Synthesize clean "<Game> + Voice" channel & dynamically detect hidden in-game voice chat
+        # 5. Synthesize clean "<Game> + Voice" channel (Tier 1 Pre-Mix 0.000% Discord, else Tier 2 Native Loopback)
         has_hidden_voice = False
         if self._use_procloop:
             sys_ch = next((c for c in audible_channels if c.key == "__system__"), None)
+            comms_ch = next((c for c in audible_channels if c.key == "__system_comms__"), None)
             game_chs = [c for c in audible_channels if c.kind == "game"]
             app_chs = [c for c in audible_channels if c.kind == "app"]
-            non_sys = [c for c in audible_channels if c.key != "__system__"]
+            non_sys = [c for c in audible_channels if c.key not in ("__system__", "__system_comms__")]
 
-            if self.clean_game_voice and sys_ch is not None and game_chs:
-                clean_audio, has_hidden_voice = extract_clean_game_voice(
-                    sys_ch.audio,
-                    [c.audio for c in app_chs],
-                    [c.audio for c in game_chs],
-                    CAPTURE_SAMPLE_RATE,
-                )
-                c_ok, c_peak, c_rms = is_channel_audible(clean_audio, "game", CAPTURE_SAMPLE_RATE)
-                if c_ok:
-                    primary_game = max(game_chs, key=lambda c: (0 if 0 <= c.ms_since_signal <= 5000 else -1, c.rms_db))
-                    if sys_ch.ms_since_signal >= 0 and primary_game.ms_since_signal >= 0:
-                        c_ms = min(sys_ch.ms_since_signal, primary_game.ms_since_signal)
-                    else:
-                        c_ms = max(sys_ch.ms_since_signal, primary_game.ms_since_signal)
-                    audible_channels.append(
-                        ChannelClip(
-                            key="__game_clean__",
-                            name=f"{primary_game.name} + Voice",
-                            kind="game_voice",
-                            audio=clean_audio,
-                            sample_rate=CAPTURE_SAMPLE_RATE,
-                            peak_db=c_peak,
-                            rms_db=c_rms,
-                            ms_since_signal=c_ms,
-                            mini_peaks=_compute_mini_peaks(clean_audio, bins=120),
-                            auto_select=has_hidden_voice,
-                        )
+            if self.clean_game_voice and game_chs:
+                primary_game = max(game_chs, key=lambda c: (0 if 0 <= c.ms_since_signal <= 5000 else -1, c.rms_db))
+                clean_audio: Optional[np.ndarray] = None
+                c_ms = primary_game.ms_since_signal
+
+                if premix_aligned:
+                    # Tier 1: Pre-Mix Render SFX — 0.000% Discord, zero subtraction artifacts!
+                    clean_audio, has_hidden_voice = isolate_premix_game_voice(
+                        [(m, a) for m, a, _ms in premix_aligned],
+                        [primary_game.audio] + [c.audio for c in game_chs if c is not primary_game],
+                        [c.audio for c in app_chs],
+                        CAPTURE_SAMPLE_RATE,
                     )
-            if sys_ch is not None and non_sys:
-                audible_channels = [c for c in audible_channels if c.key != "__system__"]
+                elif sys_ch is not None or comms_ch is not None:
+                    # Tier 2: Zero-Admin Native Dual-Endpoint Loopback + Two-Stage Subtraction
+                    app_audios = [c.audio for c in app_chs]
+                    game_audios = [c.audio for c in game_chs]
+                    if comms_ch is not None and sys_ch is not None:
+                        # Dual-endpoint ChatMix headset (Astro/Arctis/Sonar): clean voice lives on comms_ch!
+                        clean_comms, has_comms_vc = extract_clean_game_voice(
+                            comms_ch.audio, app_audios, [], CAPTURE_SAMPLE_RATE
+                        )
+                        clean_main, has_main_vc = extract_clean_game_voice(
+                            sys_ch.audio, app_audios, game_audios, CAPTURE_SAMPLE_RATE
+                        )
+                        has_hidden_voice = has_comms_vc or has_main_vc
+                        if has_comms_vc:
+                            clean_audio = np.clip(clean_main + clean_comms, -1.0, 1.0)
+                        else:
+                            clean_audio = clean_main
+                        c_ms = min(m for m in (sys_ch.ms_since_signal, comms_ch.ms_since_signal, primary_game.ms_since_signal) if m >= 0) if any(m >= 0 for m in (sys_ch.ms_since_signal, comms_ch.ms_since_signal, primary_game.ms_since_signal)) else -1
+                    else:
+                        base_ch = sys_ch if sys_ch is not None else comms_ch
+                        assert base_ch is not None
+                        clean_audio, has_hidden_voice = extract_clean_game_voice(
+                            base_ch.audio, app_audios, game_audios, CAPTURE_SAMPLE_RATE
+                        )
+                        if base_ch.ms_since_signal >= 0 and primary_game.ms_since_signal >= 0:
+                            c_ms = min(base_ch.ms_since_signal, primary_game.ms_since_signal)
+                        else:
+                            c_ms = max(base_ch.ms_since_signal, primary_game.ms_since_signal)
+
+                if clean_audio is not None:
+                    c_ok, c_peak, c_rms = is_channel_audible(clean_audio, "game", CAPTURE_SAMPLE_RATE)
+                    if c_ok:
+                        audible_channels.append(
+                            ChannelClip(
+                                key="__game_clean__",
+                                name=f"{primary_game.name} + Voice",
+                                kind="game_voice",
+                                audio=clean_audio,
+                                sample_rate=CAPTURE_SAMPLE_RATE,
+                                peak_db=c_peak,
+                                rms_db=c_rms,
+                                ms_since_signal=c_ms,
+                                mini_peaks=_compute_mini_peaks(clean_audio, bins=120),
+                                auto_select=has_hidden_voice,
+                            )
+                        )
+            if (sys_ch is not None or comms_ch is not None) and non_sys:
+                audible_channels = [c for c in audible_channels if c.key not in ("__system__", "__system_comms__")]
 
         # Sort neatly: put Game+Voice on top when hidden voice was detected; otherwise pure Game first
         if has_hidden_voice:

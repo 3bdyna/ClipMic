@@ -160,14 +160,38 @@ static const PROPERTYKEY PKEY_AudioEndpoint_GUID_ =
 #define APOERR_FORMAT_NOT_SUPPORTED ((HRESULT)0x88890003L)
 
 // ------------------------------------------------------------------ ClipMic APO identity
-// {A4E7B219-8F3C-4D6A-9E12-7B5C1D3F8A42}
+// {A4E7B219-8F3C-4D6A-9E12-7B5C1D3F8A42} — Capture (Direct Mic EFX)
 static const CLSID CLSID_ClipMicAPO =
     {0xa4e7b219, 0x8f3c, 0x4d6a, {0x9e, 0x12, 0x7b, 0x5c, 0x1d, 0x3f, 0x8a, 0x42}};
+// {B7F3C421-9A4E-4B8D-8C21-3E6F9A2D5B74} — Render (Pre-Mix SFX Voice Tap)
+static const CLSID CLSID_ClipMicRenderAPO =
+    {0xb7f3c421, 0x9a4e, 0x4b8d, {0x8c, 0x21, 0x3e, 0x6f, 0x9a, 0x2d, 0x5b, 0x74}};
 static const wchar_t *STATE_KEY = L"SOFTWARE\\ClipMic\\MicPlugin\\Endpoints";
+static const wchar_t *RENDER_STATE_KEY = L"SOFTWARE\\ClipMic\\MicPlugin\\RenderEndpoints";
 #ifndef CLIPMIC_STATE_ROOT
 #define CLIPMIC_STATE_ROOT HKEY_LOCAL_MACHINE
 #endif
 static const uint32_t EFFECT_VERSION = 1;
+static const GUID MODE_GUID_DEFAULT =
+    {0xc18e2f7e, 0x933d, 0x4965, {0xb7, 0xd1, 0x1e, 0xef, 0x22, 0x8d, 0x2a, 0xf3}};
+static const GUID MODE_GUID_COMMS =
+    {0x98951333, 0xb9cd, 0x48b1, {0xa0, 0xa3, 0xff, 0x40, 0x68, 0x2d, 0x73, 0xf7}};
+static const GUID MODE_GUID_SPEECH =
+    {0xfc1cfc9b, 0xb9d6, 0x4cfa, {0xb5, 0xe0, 0x4b, 0xb2, 0x16, 0x68, 0x78, 0xb2}};
+static const GUID MODE_GUID_MEDIA =
+    {0x4780004e, 0x7133, 0x41d8, {0x8c, 0x74, 0x66, 0x0d, 0xad, 0xd2, 0xc0, 0xee}};
+static const GUID MODE_GUID_MOVIE =
+    {0xb26feb0d, 0xec94, 0x477c, {0x94, 0x94, 0xd1, 0xab, 0x8e, 0x75, 0x3f, 0x6e}};
+
+static const uint32_t RENDER_RING_MAGIC = 0x434d524e;  // "CMRN"
+static const uint32_t RENDER_RING_VERSION = 1;
+static const uint32_t RENDER_HEADER_BYTES = 4096;
+static const uint32_t RENDER_SLOT_OFFSET = 256;
+static const uint32_t RENDER_SLOTS = 8;
+static const uint32_t RENDER_SLOT_FRAMES = 65536;  // ~1.36s at 48 kHz (256 KB per slot)
+static const uint32_t RENDER_SLOT_BYTES = RENDER_SLOT_FRAMES * 2 * sizeof(int16_t);
+static const uint64_t RENDER_READER_ACTIVE_MS = 5000;
+static const uint64_t RENDER_SLOT_STALE_MS = 3000;
 static const wchar_t *APO_CLASS_KEY =
     L"SYSTEM\\CurrentControlSet\\Control\\Class\\{5989fce8-9cd0-467d-8a6a-5419e31529d4}";
 static const wchar_t *EAPO_KEY = L"SOFTWARE\\EqualizerAPO\\Child APOs";
@@ -227,6 +251,31 @@ struct RingHeader {
     volatile uint32_t effect_version; // 52
     uint32_t board_pid;            // 56
     uint32_t pad0;                 // 60
+};
+
+struct RenderSlotMeta {
+    volatile LONG owner;             // 0
+    volatile uint32_t mode;          // 4   0=DEFAULT, 1=COMMS, 2=SPEECH, 3=MEDIA, 4=MOVIE, 5=OTHER
+    volatile uint32_t rate;          // 8
+    volatile uint32_t channels;      // 12
+    volatile uint32_t endpoint_hash; // 16
+    volatile uint32_t generation;    // 20
+    volatile uint64_t write_pos;     // 24
+    volatile uint64_t tick;          // 32
+    volatile int64_t last_write_qpc; // 40
+    volatile int64_t last_signal_qpc;// 48
+    uint8_t pad[8];                  // 56..63 (total 64 bytes)
+};
+
+struct RenderRingHeader {
+    uint32_t magic;                  // 0
+    uint32_t version;                // 4
+    uint32_t slot_count;             // 8
+    uint32_t slot_frames;            // 12
+    volatile uint32_t effect_version;// 16
+    uint32_t pad0;                   // 20
+    volatile uint64_t reader_tick;   // 24
+    uint8_t pad1[224];               // 32..255
 };
 #pragma pack(pop)
 
@@ -1112,9 +1161,575 @@ private:
     float m_repW = 0.0f;
 };
 
+// ------------------------------------------------------------------ ClipMicRenderAPO (Pre-Mix SFX)
+static uint32_t modeToId(const GUID &g) {
+    if (IsEqualGUID(g, MODE_GUID_DEFAULT)) return 0;
+    if (IsEqualGUID(g, MODE_GUID_COMMS)) return 1;
+    if (IsEqualGUID(g, MODE_GUID_SPEECH)) return 2;
+    if (IsEqualGUID(g, MODE_GUID_MEDIA)) return 3;
+    if (IsEqualGUID(g, MODE_GUID_MOVIE)) return 4;
+    return 5;
+}
+
+static uint32_t hashEndpointW(const wchar_t *s) {
+    uint32_t h = 2166136261u;
+    if (!s) return h;
+    for (; *s; ++s) {
+        wchar_t c = *s;
+        if (c >= L'A' && c <= L'Z') c = (wchar_t)(c - L'A' + L'a');
+        h ^= (uint32_t)(uint16_t)c;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static int64_t queryQpcNow() {
+    LARGE_INTEGER li;
+    li.QuadPart = 0;
+    QueryPerformanceCounter(&li);
+    return (int64_t)li.QuadPart;
+}
+
+static inline int16_t floatToI16(float x) {
+    if (!(x == x)) return 0;
+    if (x >= 1.0f) return 32767;
+    if (x <= -1.0f) return -32768;
+    return (int16_t)lrintf(x * 32767.0f);
+}
+
+class ClipMicRenderAPO : public IAudioProcessingObject,
+                         public IAudioProcessingObjectRT,
+                         public IAudioProcessingObjectConfiguration,
+                         public IAudioSystemEffects {
+public:
+    struct Inner : public IUnknown {
+        ClipMicRenderAPO *self;
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+            return self->innerQuery(riid, ppv);
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&self->m_ref); }
+        ULONG STDMETHODCALLTYPE Release() override {
+            LONG r = InterlockedDecrement(&self->m_ref);
+            if (r == 0) delete self;
+            return r;
+        }
+    };
+
+    explicit ClipMicRenderAPO(IUnknown *outer) {
+        InterlockedIncrement(&g_objects);
+        m_inner.self = this;
+        m_outer = outer ? outer : &m_inner;
+        m_id = (LONG)((GetCurrentProcessId() << 12) ^ (DWORD)InterlockedIncrement(&g_ids));
+        if (!m_id) m_id = 1;
+    }
+    IUnknown *inner() { return &m_inner; }
+
+    HRESULT innerQuery(REFIID riid, void **ppv) {
+        if (!ppv) return E_POINTER;
+        if (IsEqualIID(riid, IID_IUnknown))
+            *ppv = &m_inner;
+        else if (IsEqualIID(riid, IID_IAudioProcessingObject_))
+            *ppv = static_cast<IAudioProcessingObject *>(this);
+        else if (IsEqualIID(riid, IID_IAudioProcessingObjectRT_))
+            *ppv = static_cast<IAudioProcessingObjectRT *>(this);
+        else if (IsEqualIID(riid, IID_IAudioProcessingObjectConfiguration_))
+            *ppv = static_cast<IAudioProcessingObjectConfiguration *>(this);
+        else if (IsEqualIID(riid, IID_IAudioSystemEffects_))
+            *ppv = static_cast<IAudioSystemEffects *>(this);
+        else {
+            *ppv = NULL;
+            return E_NOINTERFACE;
+        }
+        static_cast<IUnknown *>(*ppv)->AddRef();
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+        return m_outer->QueryInterface(riid, ppv);
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return m_outer->AddRef(); }
+    ULONG STDMETHODCALLTYPE Release() override { return m_outer->Release(); }
+
+    HRESULT STDMETHODCALLTYPE Reset() override {
+        return m_child ? m_child->Reset() : S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetLatency(HNSTIME *pTime) override {
+        if (!pTime) return E_POINTER;
+        if (m_child) return m_child->GetLatency(pTime);
+        *pTime = 0;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetRegistrationProperties(APO_REG_PROPERTIES **pp) override {
+        if (!pp) return E_POINTER;
+        APO_REG_PROPERTIES *p = (APO_REG_PROPERTIES *)CoTaskMemAlloc(sizeof(APO_REG_PROPERTIES));
+        if (!p) return E_OUTOFMEMORY;
+        memset(p, 0, sizeof *p);
+        p->clsid = CLSID_ClipMicRenderAPO;
+        p->Flags = APO_FLAG_DEFAULT;
+        wcscpy(p->szFriendlyName, L"ClipMic Pre-Mix Voice Tap APO");
+        wcscpy(p->szCopyrightInfo, L"ClipMic contributors (GPLv3)");
+        p->u32MajorVersion = 1;
+        p->u32MinInputConnections = p->u32MaxInputConnections = 1;
+        p->u32MinOutputConnections = p->u32MaxOutputConnections = 1;
+        p->u32MaxInstances = 0xffffffff;
+        p->u32NumAPOInterfaces = 1;
+        p->iidAPOInterfaceList[0] = IID_IAudioProcessingObject_;
+        *pp = p;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Initialize(UINT32 cb, BYTE *data) override {
+        bool discovery = false;
+        wchar_t endpoint[64] = L"";
+        m_mode = 0;
+        if (data && cb >= sizeof(APOInitSystemEffects)) {
+            APOInitSystemEffects *init = (APOInitSystemEffects *)data;
+            if (cb >= sizeof(APOInitSystemEffects2)) {
+                APOInitSystemEffects2 *init2 = (APOInitSystemEffects2 *)data;
+                discovery = init2->InitializeForDiscoveryOnly != FALSE;
+                m_mode = modeToId(init2->AudioProcessingMode);
+            }
+            if (init->pAPOEndpointProperties) {
+                PROPVARIANT v;
+                PropVariantInit(&v);
+                if (SUCCEEDED(init->pAPOEndpointProperties->GetValue(PKEY_AudioEndpoint_GUID_, &v))
+                        && v.vt == VT_LPWSTR && v.pwszVal) {
+                    wcsncpy(endpoint, v.pwszVal, 63);
+                    endpoint[63] = 0;
+                }
+                PropVariantClear(&v);
+            }
+            m_endpointHash = hashEndpointW(endpoint);
+            loadChild(endpoint, cb, data);
+        }
+        logf("render init: endpoint %ls, mode %u, discovery %d, child %s",
+             endpoint, m_mode, (int)discovery, m_child ? "yes" : "no");
+        if (!discovery && !m_ring && !guarded([](void *p) { ((ClipMicRenderAPO *)p)->openRing(); }, this)) {
+            m_ring = NULL;
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE IsInputFormatSupported(IAudioMediaType *opp, IAudioMediaType *req,
+                                                     IAudioMediaType **out) override {
+        if (m_child) return m_child->IsInputFormatSupported(opp, req, out);
+        return sameFormat(opp, req, out);
+    }
+    HRESULT STDMETHODCALLTYPE IsOutputFormatSupported(IAudioMediaType *opp, IAudioMediaType *req,
+                                                      IAudioMediaType **out) override {
+        if (m_child) return m_child->IsOutputFormatSupported(opp, req, out);
+        return sameFormat(opp, req, out);
+    }
+    HRESULT STDMETHODCALLTYPE GetInputChannelCount(UINT32 *n) override {
+        if (!n) return E_POINTER;
+        if (m_child) return m_child->GetInputChannelCount(n);
+        *n = m_channels;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE LockForProcess(UINT32 nIn, APO_CONNECTION_DESCRIPTOR **in,
+                                             UINT32 nOut, APO_CONNECTION_DESCRIPTOR **out) override {
+        if (nIn < 1 || nOut < 1 || !in || !out || !in[0] || !out[0]) return E_INVALIDARG;
+        if (m_childConfig) {
+            HRESULT hr = m_childConfig->LockForProcess(nIn, in, nOut, out);
+            if (FAILED(hr)) {
+                if (!sameShape(in[0], out[0])) return hr;
+                dropChild();
+            }
+        }
+        const WAVEFORMATEX *f = out[0]->pFormat ? out[0]->pFormat->GetAudioFormat() : NULL;
+        m_kind = kindOf(f);
+        m_frameBytes = f ? f->nBlockAlign : 0;
+        m_channels = f ? f->nChannels : 0;
+        m_rate = f ? f->nSamplesPerSec : 0;
+        m_locked = true;
+        m_restUntil = 0;
+        if (!m_ring) {
+            guarded([](void *p) { ((ClipMicRenderAPO *)p)->openRing(); }, this);
+        }
+        if (m_ring && m_rate && m_channels) {
+            guarded([](void *p) { ((ClipMicRenderAPO *)p)->claimSlot(); }, this);
+        }
+        logf("render lock: mode %u, %u Hz, %u ch, kind %d, ring %s, slot %d",
+             m_mode, m_rate, m_channels, (int)m_kind, m_ring ? "open" : "missing", m_slotIdx);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE UnlockForProcess() override {
+        m_locked = false;
+        releaseSlotGuarded();
+        return m_childConfig ? m_childConfig->UnlockForProcess() : S_OK;
+    }
+
+    void STDMETHODCALLTYPE APOProcess(UINT32 nIn, APO_CONNECTION_PROPERTY **in, UINT32 nOut,
+                                      APO_CONNECTION_PROPERTY **out) override {
+        // Always pass audio through 100% untouched (read-only tap)
+        if (m_childRT) {
+            m_childRT->APOProcess(nIn, in, nOut, out);
+        } else if (nIn >= 1 && nOut >= 1) {
+            APO_CONNECTION_PROPERTY *i = in[0], *o = out[0];
+            if (o->pBuffer != i->pBuffer && i->u32BufferFlags == BUFFER_VALID)
+                memcpy((void *)o->pBuffer, (const void *)i->pBuffer,
+                       (size_t)i->u32ValidFrameCount * m_frameBytes);
+            o->u32ValidFrameCount = i->u32ValidFrameCount;
+            o->u32BufferFlags = i->u32BufferFlags;
+        }
+        if (nOut >= 1 && m_ring && m_channels && m_rate && m_kind != KIND_NONE) {
+            tapGuarded(out[0]);
+        }
+    }
+    UINT32 STDMETHODCALLTYPE CalcInputFrames(UINT32 n) override {
+        return m_childRT ? m_childRT->CalcInputFrames(n) : n;
+    }
+    UINT32 STDMETHODCALLTYPE CalcOutputFrames(UINT32 n) override {
+        return m_childRT ? m_childRT->CalcOutputFrames(n) : n;
+    }
+
+private:
+    virtual ~ClipMicRenderAPO() {
+        releaseSlotGuarded();
+        dropChild();
+        if (m_view) UnmapViewOfFile(m_view);
+        if (m_map) CloseHandle(m_map);
+        if (m_file != INVALID_HANDLE_VALUE) CloseHandle(m_file);
+        InterlockedDecrement(&g_objects);
+    }
+
+    HRESULT sameFormat(IAudioMediaType *opp, IAudioMediaType *req, IAudioMediaType **out) {
+        if (!req || !out) return E_POINTER;
+        *out = NULL;
+        const WAVEFORMATEX *rf = req->GetAudioFormat();
+        SampleKind k = kindOf(rf);
+        if (k == KIND_NONE) return APOERR_FORMAT_NOT_SUPPORTED;
+        if (opp) {
+            const WAVEFORMATEX *a = opp->GetAudioFormat();
+            if (a && (a->nSamplesPerSec != rf->nSamplesPerSec || a->nChannels != rf->nChannels
+                      || kindOf(a) != k)) {
+                opp->AddRef();
+                *out = opp;
+                return S_FALSE;
+            }
+        }
+        req->AddRef();
+        *out = req;
+        return S_OK;
+    }
+
+    static bool sameShape(const APO_CONNECTION_DESCRIPTOR *in, const APO_CONNECTION_DESCRIPTOR *out) {
+        const WAVEFORMATEX *a = in->pFormat ? in->pFormat->GetAudioFormat() : NULL;
+        const WAVEFORMATEX *b = out->pFormat ? out->pFormat->GetAudioFormat() : NULL;
+        SampleKind k = kindOf(a);
+        return k != KIND_NONE && kindOf(b) == k && a->nChannels == b->nChannels
+               && a->nSamplesPerSec == b->nSamplesPerSec;
+    }
+
+    void dropChild() {
+        if (m_childConfig) m_childConfig->Release();
+        if (m_childRT) m_childRT->Release();
+        if (m_child) m_child->Release();
+        m_childConfig = NULL;
+        m_childRT = NULL;
+        m_child = NULL;
+    }
+
+    static HRESULT createDriverApo(const wchar_t *clsidText, REFCLSID clsid,
+                                   IAudioProcessingObject **out) {
+        HKEY cls;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, APO_CLASS_KEY, 0, KEY_READ, &cls) != ERROR_SUCCESS)
+            return REGDB_E_CLASSNOTREG;
+        HRESULT hr = REGDB_E_CLASSNOTREG;
+        for (DWORD i = 0; hr == REGDB_E_CLASSNOTREG; i++) {
+            wchar_t sub[64], key[192], raw[MAX_PATH], path[MAX_PATH];
+            DWORD n = 64;
+            LONG r = RegEnumKeyExW(cls, i, sub, &n, NULL, NULL, NULL, NULL);
+            if (r == ERROR_NO_MORE_ITEMS) break;
+            if (r != ERROR_SUCCESS) continue;
+            _snwprintf(key, 192, L"%ls\\Classes\\CLSID\\%ls\\InprocServer32", sub, clsidText);
+            key[191] = 0;
+            DWORD size = sizeof raw;
+            if (RegGetValueW(cls, key, NULL, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+                             NULL, raw, &size) != ERROR_SUCCESS)
+                continue;
+            DWORD len = ExpandEnvironmentStringsW(raw, path, MAX_PATH);
+            if (!len || len > MAX_PATH || path[0] == 0 || path[1] != L':') break;
+            HMODULE dll = LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+            if (!dll) {
+                hr = HRESULT_FROM_WIN32(GetLastError());
+                break;
+            }
+            typedef HRESULT(STDAPICALLTYPE * GetClassObjectFn)(REFCLSID, REFIID, void **);
+            GetClassObjectFn get = (GetClassObjectFn)(void *)GetProcAddress(dll, "DllGetClassObject");
+            IClassFactory *cf = NULL;
+            hr = get ? get(clsid, IID_IClassFactory, (void **)&cf) : CLASS_E_CLASSNOTAVAILABLE;
+            if (SUCCEEDED(hr) && cf) {
+                hr = cf->CreateInstance(NULL, IID_IAudioProcessingObject_, (void **)out);
+                cf->Release();
+            } else if (SUCCEEDED(hr)) {
+                hr = E_NOINTERFACE;
+            }
+            if (FAILED(hr) || !*out) {
+                *out = NULL;
+                FreeLibrary(dll);
+                if (SUCCEEDED(hr)) hr = E_NOINTERFACE;
+            }
+        }
+        RegCloseKey(cls);
+        return hr;
+    }
+
+    void loadChild(const wchar_t *endpoint, UINT32 cb, BYTE *data) {
+        if (!endpoint[0] || m_child || t_loading) return;
+        struct Loading {
+            Loading() { t_loading++; }
+            ~Loading() { t_loading--; }
+        } loading;
+        wchar_t key[256], value[64];
+        _snwprintf(key, 256, L"%ls\\%ls", RENDER_STATE_KEY, endpoint);
+        key[255] = 0;
+        DWORD size = sizeof value;
+        if (RegGetValueW(CLIPMIC_STATE_ROOT, key, L"Original", RRF_RT_REG_SZ, NULL, value, &size)
+                != ERROR_SUCCESS || !value[0])
+            return;
+        CLSID clsid;
+        if (FAILED(CLSIDFromString(value, &clsid)) || IsEqualCLSID(clsid, CLSID_ClipMicRenderAPO)
+                || IsEqualCLSID(clsid, CLSID_ClipMicAPO))
+            return;
+        IAudioProcessingObject *child = NULL;
+        HRESULT hr = CoCreateInstance(clsid, NULL, CLSCTX_INPROC_SERVER, IID_IAudioProcessingObject_,
+                                      (void **)&child);
+        if (hr == REGDB_E_CLASSNOTREG) hr = createDriverApo(value, clsid, &child);
+        if (FAILED(hr) || !child) return;
+        BYTE *copy = (BYTE *)CoTaskMemAlloc(cb);
+        if (!copy) { child->Release(); return; }
+        memcpy(copy, data, cb);
+        ((APOInitBaseStruct *)copy)->clsid = clsid;
+        hr = child->Initialize(cb, copy);
+        CoTaskMemFree(copy);
+        if (FAILED(hr)) { child->Release(); return; }
+        if (FAILED(child->QueryInterface(IID_IAudioProcessingObjectRT_, (void **)&m_childRT)) ||
+            FAILED(child->QueryInterface(IID_IAudioProcessingObjectConfiguration_,
+                                         (void **)&m_childConfig))) {
+            if (m_childRT) m_childRT->Release();
+            m_childRT = NULL;
+            m_childConfig = NULL;
+            child->Release();
+            return;
+        }
+        m_child = child;
+    }
+
+    void openRing() {
+        if (m_ring) return;
+        initDataDir();
+        wchar_t path[MAX_PATH];
+        _snwprintf(path, MAX_PATH, L"%ls\\render_ring.bin", g_dataDir);
+        path[MAX_PATH - 1] = 0;
+        m_file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (m_file == INVALID_HANDLE_VALUE) return;
+        LARGE_INTEGER size;
+        uint64_t need = (uint64_t)RENDER_HEADER_BYTES + (uint64_t)RENDER_SLOTS * RENDER_SLOT_BYTES;
+        if (!GetFileSizeEx(m_file, &size) || (uint64_t)size.QuadPart < need) return;
+        m_map = CreateFileMappingW(m_file, NULL, PAGE_READWRITE, 0, 0, NULL);
+        if (!m_map) return;
+        RenderRingHeader *h = (RenderRingHeader *)MapViewOfFile(m_map, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+        if (!h) return;
+        m_view = h;
+        if (h->magic != RENDER_RING_MAGIC || h->version != RENDER_RING_VERSION ||
+                h->slot_count != RENDER_SLOTS || h->slot_frames != RENDER_SLOT_FRAMES)
+            return;
+        m_ring = h;
+        m_pcmBase = (int16_t *)((BYTE *)h + RENDER_HEADER_BYTES);
+        h->effect_version = EFFECT_VERSION;
+    }
+
+    RenderSlotMeta *slots() { return (RenderSlotMeta *)((BYTE *)m_ring + RENDER_SLOT_OFFSET); }
+
+    void claimSlot() {
+        if (!m_ring) return;
+        if (m_slot && m_slot->owner == m_id) {
+            m_slot->mode = m_mode;
+            m_slot->rate = m_rate;
+            m_slot->channels = m_channels;
+            m_slot->endpoint_hash = m_endpointHash;
+            m_slot->generation = m_slot->generation + 1;
+            m_slot->tick = GetTickCount64();
+            return;
+        }
+        m_slot = NULL;
+        m_slotIdx = -1;
+        uint64_t now = GetTickCount64();
+        RenderSlotMeta *s = slots();
+        for (int pass = 0; pass < 2 && !m_slot; pass++) {
+            for (uint32_t i = 0; i < RENDER_SLOTS; i++) {
+                LONG cur = s[i].owner;
+                bool free = cur == 0 || (pass == 1 && now - s[i].tick > RENDER_SLOT_STALE_MS);
+                if (!free) continue;
+                if (InterlockedCompareExchange(&s[i].owner, m_id, cur) == cur) {
+                    m_slot = &s[i];
+                    m_slotIdx = (int)i;
+                    break;
+                }
+            }
+        }
+        if (!m_slot) return;
+        m_slot->mode = m_mode;
+        m_slot->rate = m_rate;
+        m_slot->channels = m_channels;
+        m_slot->endpoint_hash = m_endpointHash;
+        m_slot->write_pos = 0;
+        m_slot->last_write_qpc = queryQpcNow();
+        m_slot->last_signal_qpc = 0;
+        m_slot->tick = now;
+        m_slot->generation = m_slot->generation + 1;
+    }
+
+    void releaseSlot() {
+        if (!m_slot) return;
+        InterlockedCompareExchange(&m_slot->owner, 0, m_id);
+        m_slot = NULL;
+        m_slotIdx = -1;
+    }
+
+    void releaseSlotGuarded() {
+        if (m_slot && !guarded([](void *p) { ((ClipMicRenderAPO *)p)->releaseSlot(); }, this)) {
+            m_slot = NULL;
+            m_slotIdx = -1;
+        }
+    }
+
+    struct TapCall { ClipMicRenderAPO *self; const APO_CONNECTION_PROPERTY *o; };
+
+    void tapGuarded(const APO_CONNECTION_PROPERTY *o) {
+        uint64_t now = GetTickCount64();
+        if (m_restUntil && now < m_restUntil) return;
+        m_restUntil = 0;
+        if (!o || !o->u32ValidFrameCount) return;
+        TapCall call = {this, o};
+        if (!guarded([](void *p) {
+                TapCall *c = (TapCall *)p;
+                c->self->tap(c->o);
+            }, &call)) {
+            m_restUntil = now + FAULT_REST_MS;
+        }
+    }
+
+    static inline float readSample(SampleKind k, const BYTE *base, size_t idx) {
+        if (k == KIND_F32) return ((const float *)base)[idx];
+        if (k == KIND_I16) return (float)((const int16_t *)base)[idx] * (1.0f / 32768.0f);
+        if (k == KIND_I24) {
+            const uint8_t *s = base + idx * 3;
+            int32_t v = (int32_t)((uint32_t)s[0] << 8 | (uint32_t)s[1] << 16 | (uint32_t)s[2] << 24);
+            return (float)(v >> 8) * (1.0f / 8388608.0f);
+        }
+        return (float)((double)((const int32_t *)base)[idx] * (1.0 / 2147483648.0));
+    }
+
+    void tap(const APO_CONNECTION_PROPERTY *o) {
+        RenderRingHeader *h = m_ring;
+        if (h->magic != RENDER_RING_MAGIC || h->version != RENDER_RING_VERSION) return;
+        uint64_t now = GetTickCount64();
+        // Zero overhead when ClipMic is not running
+        if (now - h->reader_tick > RENDER_READER_ACTIVE_MS) {
+            if (m_slot && m_slot->owner == m_id) m_slot->tick = now;
+            return;
+        }
+        if (m_slot && m_slot->owner != m_id) {
+            m_slot = NULL;
+            m_slotIdx = -1;
+        }
+        if (!m_slot && m_locked) claimSlot();
+        if (!m_slot || m_slotIdx < 0) return;
+
+        UINT32 frames = o->u32ValidFrameCount;
+        UINT32 ch = m_channels;
+        int16_t *ring = m_pcmBase + (size_t)m_slotIdx * (RENDER_SLOT_FRAMES * 2);
+        const uint32_t mask = RENDER_SLOT_FRAMES - 1;
+        uint64_t wp = m_slot->write_pos;
+        bool valid = (o->u32BufferFlags == BUFFER_VALID) && (o->pBuffer != 0);
+        const BYTE *src = (const BYTE *)o->pBuffer;
+        bool hasSig = false;
+
+        if (!valid) {
+            for (UINT32 i = 0; i < frames; i++) {
+                uint32_t pos = (uint32_t)((wp + i) & mask);
+                ring[pos * 2] = 0;
+                ring[pos * 2 + 1] = 0;
+            }
+        } else {
+            for (UINT32 i = 0; i < frames; i++) {
+                float fl = 0.0f, fr = 0.0f;
+                size_t base = (size_t)i * ch;
+                if (ch == 1) {
+                    fl = fr = readSample(m_kind, src, base);
+                } else if (ch == 2) {
+                    fl = readSample(m_kind, src, base);
+                    fr = readSample(m_kind, src, base + 1);
+                } else if (ch >= 6) {
+                    // ITU-R 5.1 / 7.1 downmix to stereo for tap only (playback untouched)
+                    fl = readSample(m_kind, src, base);
+                    fr = readSample(m_kind, src, base + 1);
+                    float fc = readSample(m_kind, src, base + 2) * 0.707f;
+                    fl += fc + readSample(m_kind, src, base + 4) * 0.5f;
+                    fr += fc + readSample(m_kind, src, base + 5) * 0.5f;
+                    if (ch >= 8) {
+                        fl += readSample(m_kind, src, base + 6) * 0.5f;
+                        fr += readSample(m_kind, src, base + 7) * 0.5f;
+                    }
+                } else {
+                    float sl = 0.0f, sr = 0.0f;
+                    UINT32 nl = 0, nr = 0;
+                    for (UINT32 c = 0; c < ch; c++) {
+                        float v = readSample(m_kind, src, base + c);
+                        if ((c & 1) == 0) { sl += v; nl++; } else { sr += v; nr++; }
+                    }
+                    fl = nl ? sl / (float)nl : 0.0f;
+                    fr = nr ? sr / (float)nr : fl;
+                }
+                int16_t il = floatToI16(fl);
+                int16_t ir = floatToI16(fr);
+                if (!hasSig && (il > 8 || il < -8 || ir > 8 || ir < -8)) hasSig = true;
+                uint32_t pos = (uint32_t)((wp + i) & mask);
+                ring[pos * 2] = il;
+                ring[pos * 2 + 1] = ir;
+            }
+        }
+
+        int64_t qpc = queryQpcNow();
+        MemoryBarrier();
+        m_slot->write_pos = wp + frames;
+        m_slot->last_write_qpc = qpc;
+        m_slot->tick = now;
+        if (hasSig) m_slot->last_signal_qpc = qpc;
+    }
+
+    LONG m_ref = 1;
+    Inner m_inner;
+    IUnknown *m_outer = NULL;
+    LONG m_id = 0;
+    IAudioProcessingObject *m_child = NULL;
+    IAudioProcessingObjectRT *m_childRT = NULL;
+    IAudioProcessingObjectConfiguration *m_childConfig = NULL;
+    HANDLE m_file = INVALID_HANDLE_VALUE;
+    HANDLE m_map = NULL;
+    void *m_view = NULL;
+    RenderRingHeader *m_ring = NULL;
+    int16_t *m_pcmBase = NULL;
+    RenderSlotMeta *m_slot = NULL;
+    int m_slotIdx = -1;
+    uint64_t m_restUntil = 0;
+    UINT32 m_channels = 0;
+    UINT32 m_rate = 0;
+    uint32_t m_mode = 0;
+    uint32_t m_endpointHash = 0;
+    SampleKind m_kind = KIND_NONE;
+    UINT32 m_frameBytes = 0;
+    bool m_locked = false;
+};
+
 // ------------------------------------------------------------------ COM exports
 class Factory : public IClassFactory {
 public:
+    explicit Factory(bool isRender) : m_isRender(isRender) {}
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
         if (!ppv) return E_POINTER;
         if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IClassFactory)) {
@@ -1131,6 +1746,13 @@ public:
         if (!ppv) return E_POINTER;
         *ppv = NULL;
         if (outer && !IsEqualIID(riid, IID_IUnknown)) return CLASS_E_NOAGGREGATION;
+        if (m_isRender) {
+            ClipMicRenderAPO *apo = new (std::nothrow) ClipMicRenderAPO(outer);
+            if (!apo) return E_OUTOFMEMORY;
+            HRESULT hr = apo->innerQuery(riid, ppv);
+            apo->inner()->Release();
+            return hr;
+        }
         ClipMicAPO *apo = new (std::nothrow) ClipMicAPO(outer);
         if (!apo) return E_OUTOFMEMORY;
         HRESULT hr = apo->innerQuery(riid, ppv);
@@ -1142,16 +1764,22 @@ public:
         else InterlockedDecrement(&g_locks);
         return S_OK;
     }
+private:
+    bool m_isRender;
 };
 
-static Factory g_factory;
+static Factory g_factory(false);
+static Factory g_renderFactory(true);
 
 extern "C" __declspec(dllexport) HRESULT STDAPICALLTYPE DllGetClassObject(REFCLSID clsid, REFIID riid,
                                                                           void **ppv) {
     if (!ppv) return E_POINTER;
     *ppv = NULL;
-    if (!IsEqualCLSID(clsid, CLSID_ClipMicAPO)) return CLASS_E_CLASSNOTAVAILABLE;
-    return g_factory.QueryInterface(riid, ppv);
+    if (IsEqualCLSID(clsid, CLSID_ClipMicAPO))
+        return g_factory.QueryInterface(riid, ppv);
+    if (IsEqualCLSID(clsid, CLSID_ClipMicRenderAPO))
+        return g_renderFactory.QueryInterface(riid, ppv);
+    return CLASS_E_CLASSNOTAVAILABLE;
 }
 
 extern "C" __declspec(dllexport) HRESULT STDAPICALLTYPE DllCanUnloadNow() {

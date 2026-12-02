@@ -28,8 +28,10 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <vector>
 
 // Process loopback activation constants/structs (guarded for MinGW header compatibility)
@@ -81,6 +83,10 @@ static const GUID kIID_IAgileObject =
     {0x94EA2B94, 0xE9CC, 0x49E0, {0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90}};
 static const GUID kKSDATAFORMAT_SUBTYPE_IEEE_FLOAT =
     {0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
+static const CLSID kCLSID_MMDeviceEnumerator =
+    {0xBCDE0395, 0xE52F, 0x467C, {0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E}};
+static const IID kIID_IMMDeviceEnumerator =
+    {0xA95664D2, 0x9614, 0x4F35, {0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6}};
 
 typedef HRESULT(WINAPI* PFN_ActivateAudioInterfaceAsync)(
     LPCWSTR deviceInterfacePath,
@@ -277,8 +283,17 @@ static inline void ConvertFloatToInt16(int16_t* dst, const float* src, size_t co
     }
 }
 
+enum SessionKind : uint32_t {
+    SESSION_PROCLOOP = 0,
+    SESSION_DEVICE_LOOPBACK = 1,
+    SESSION_MIC_CAPTURE = 2,
+};
+
 struct ProcLoopSession {
+    SessionKind kind = SESSION_PROCLOOP;
     DWORD pid = 0;
+    std::wstring endpoint_id;
+    uint32_t role = 0;  // 0=eConsole, 2=eCommunications
     uint32_t capacity_frames = 0;
     std::vector<int16_t> ring;  // capacity_frames * 2 interleaved stereo int16
     uint32_t write_pos = 0;
@@ -464,6 +479,101 @@ static HRESULT InitializeLoopbackClient(IAudioClient* client, bool* out_is_float
     return hr;
 }
 
+static HRESULT ActivateEndpointAudioClient(
+    bool is_capture,
+    const std::wstring& endpoint_id,
+    uint32_t role,
+    IAudioClient** out_client) {
+    *out_client = nullptr;
+    IMMDeviceEnumerator* enumerator = nullptr;
+    HRESULT hr = CoCreateInstance(
+        kCLSID_MMDeviceEnumerator,
+        nullptr,
+        CLSCTX_ALL,
+        kIID_IMMDeviceEnumerator,
+        reinterpret_cast<void**>(&enumerator));
+    if (FAILED(hr) || !enumerator) {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    IMMDevice* dev = nullptr;
+    if (!endpoint_id.empty()) {
+        hr = enumerator->GetDevice(endpoint_id.c_str(), &dev);
+    } else {
+        EDataFlow flow = is_capture ? eCapture : eRender;
+        ERole erole = (role == 2) ? eCommunications : (role == 1 ? eMultimedia : eConsole);
+        hr = enumerator->GetDefaultAudioEndpoint(flow, erole, &dev);
+    }
+    enumerator->Release();
+    if (FAILED(hr) || !dev) {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    hr = dev->Activate(kIID_IAudioClient, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(out_client));
+    dev->Release();
+    return hr;
+}
+
+static HRESULT InitializeEndpointClient(
+    IAudioClient* client,
+    bool is_loopback,
+    bool* out_is_float) {
+    DWORD base_flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
+                       AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                       AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    if (is_loopback) {
+        base_flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+    }
+
+    // Attempt 1: WAVEFORMATEXTENSIBLE IEEE Float 48kHz stereo with Windows autoconvert
+    WAVEFORMATEXTENSIBLE wfxe{};
+    wfxe.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+    wfxe.Format.nChannels = kChannels;
+    wfxe.Format.nSamplesPerSec = kSampleRate;
+    wfxe.Format.wBitsPerSample = 32;
+    wfxe.Format.nBlockAlign = (kChannels * 32) / 8;
+    wfxe.Format.nAvgBytesPerSec = kSampleRate * wfxe.Format.nBlockAlign;
+    wfxe.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+    wfxe.Samples.wValidBitsPerSample = 32;
+    wfxe.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+    wfxe.SubFormat = kKSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+
+    HRESULT hr = client->Initialize(
+        AUDCLNT_SHAREMODE_SHARED,
+        base_flags,
+        0,
+        0,
+        reinterpret_cast<const WAVEFORMATEX*>(&wfxe),
+        nullptr);
+    if (SUCCEEDED(hr)) {
+        *out_is_float = true;
+        return S_OK;
+    }
+
+    // Attempt 2: Plain 16-bit PCM 48kHz stereo with autoconvert
+    WAVEFORMATEX wfx_pcm{};
+    wfx_pcm.wFormatTag = WAVE_FORMAT_PCM;
+    wfx_pcm.nChannels = kChannels;
+    wfx_pcm.nSamplesPerSec = kSampleRate;
+    wfx_pcm.wBitsPerSample = 16;
+    wfx_pcm.nBlockAlign = (kChannels * 16) / 8;
+    wfx_pcm.nAvgBytesPerSec = kSampleRate * wfx_pcm.nBlockAlign;
+    wfx_pcm.cbSize = 0;
+
+    hr = client->Initialize(
+        AUDCLNT_SHAREMODE_SHARED,
+        base_flags,
+        0,
+        0,
+        &wfx_pcm,
+        nullptr);
+    if (SUCCEEDED(hr)) {
+        *out_is_float = false;
+        return S_OK;
+    }
+    return hr;
+}
+
 static DWORD WINAPI CaptureThreadProc(LPVOID param) {
     auto* sess = reinterpret_cast<ProcLoopSession*>(param);
     HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -473,9 +583,18 @@ static DWORD WINAPI CaptureThreadProc(LPVOID param) {
     IAudioCaptureClient* capture = nullptr;
     bool is_float = true;
 
-    HRESULT hr = ActivateProcessLoopbackClient(sess->pid, &client);
-    if (SUCCEEDED(hr) && client) {
-        hr = InitializeLoopbackClient(client, &is_float);
+    HRESULT hr = E_FAIL;
+    if (sess->kind == SESSION_PROCLOOP) {
+        hr = ActivateProcessLoopbackClient(sess->pid, &client);
+        if (SUCCEEDED(hr) && client) {
+            hr = InitializeLoopbackClient(client, &is_float);
+        }
+    } else {
+        bool is_capture = (sess->kind == SESSION_MIC_CAPTURE);
+        hr = ActivateEndpointAudioClient(is_capture, sess->endpoint_id, sess->role, &client);
+        if (SUCCEEDED(hr) && client) {
+            hr = InitializeEndpointClient(client, !is_capture, &is_float);
+        }
     }
     if (SUCCEEDED(hr) && client) {
         hr = client->SetEventHandle(sess->ready_event);
@@ -533,10 +652,12 @@ static DWORD WINAPI CaptureThreadProc(LPVOID param) {
 
                 if (!is_silent && num_frames > 0) {
                     size_t total_samples = static_cast<size_t>(num_frames) * kChannels;
+                    const float sig_f = (sess->kind == SESSION_MIC_CAPTURE) ? 0.015f : 0.0002f;
+                    const int sig_i = (sess->kind == SESSION_MIC_CAPTURE) ? 490 : 6;
                     if (is_float) {
                         const float* fptr = reinterpret_cast<const float*>(data);
                         for (size_t i = 0; i < total_samples; i += 4) {
-                            if (std::fabs(fptr[i]) > 0.0002f) {
+                            if (std::fabs(fptr[i]) > sig_f) {
                                 has_signal = true;
                                 break;
                             }
@@ -550,7 +671,7 @@ static DWORD WINAPI CaptureThreadProc(LPVOID param) {
                         const int16_t* sptr = reinterpret_cast<const int16_t*>(data);
                         for (size_t i = 0; i < total_samples; i += 4) {
                             int v = static_cast<int>(sptr[i]);
-                            if (v > 6 || v < -6) {
+                            if (v > sig_i || v < -sig_i) {
                                 has_signal = true;
                                 break;
                             }
@@ -608,35 +729,321 @@ static DWORD WINAPI ProbeThreadProc(LPVOID param) {
     return 0;
 }
 
-}  // namespace
+// ---------------------------------------------------------------------------
+// Pre-Mix Render SFX Shared-Memory Reader (matches ClipMicRenderAPO layout)
+// ---------------------------------------------------------------------------
+static constexpr uint32_t kRenderRingMagic = 0x434d524e;  // "CMRN"
+static constexpr uint32_t kRenderRingVersion = 1;
+static constexpr uint32_t kRenderHeaderBytes = 4096;
+static constexpr uint32_t kRenderSlotOffset = 256;
+static constexpr uint32_t kRenderSlots = 8;
+static constexpr uint32_t kRenderSlotFrames = 65536;
+static constexpr uint32_t kRenderSlotBytes = kRenderSlotFrames * 2 * sizeof(int16_t);
 
-extern "C" {
+#pragma pack(push, 1)
+struct SharedRenderSlotMeta {
+    volatile LONG owner;
+    volatile uint32_t mode;
+    volatile uint32_t rate;
+    volatile uint32_t channels;
+    volatile uint32_t endpoint_hash;
+    volatile uint32_t generation;
+    volatile uint64_t write_pos;
+    volatile uint64_t tick;
+    volatile int64_t last_write_qpc;
+    volatile int64_t last_signal_qpc;
+    uint8_t pad[8];
+};
 
-__declspec(dllexport) int procloop_is_supported(int32_t* out_hr) {
-    ProbeArg arg{};
-    HANDLE th = CreateThread(nullptr, 0, ProbeThreadProc, &arg, 0, nullptr);
-    if (!th) {
-        if (out_hr) *out_hr = HRESULT_FROM_WIN32(GetLastError());
-        return 0;
+struct SharedRenderHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t slot_count;
+    uint32_t slot_frames;
+    volatile uint32_t effect_version;
+    uint32_t pad0;
+    volatile uint64_t reader_tick;
+    uint8_t pad1[224];
+};
+#pragma pack(pop)
+
+struct RenderTapSlotBuf {
+    std::mutex mtx;
+    std::vector<int16_t> ring;  // allocated lazily ONLY when slot is active
+    uint32_t capacity_frames = 0;
+    uint32_t write_pos = 0;
+    uint32_t filled = 0;
+    uint32_t generation = 0;
+    uint32_t mode = 0;
+    uint32_t src_rate = kSampleRate;
+    uint64_t shared_read_pos = 0;
+    int64_t last_write_qpc = 0;
+    int64_t last_signal_qpc = 0;
+    uint64_t last_active_tick = 0;
+    bool active = false;
+
+    void WriteI16Locked(const int16_t* stereo, uint32_t count) {
+        if (count == 0 || capacity_frames == 0 || ring.empty()) return;
+        if (count >= capacity_frames) {
+            const int16_t* tail = stereo + static_cast<size_t>(count - capacity_frames) * kChannels;
+            std::memcpy(ring.data(), tail, static_cast<size_t>(capacity_frames) * kChannels * sizeof(int16_t));
+            write_pos = 0;
+            filled = capacity_frames;
+            return;
+        }
+        uint32_t first = capacity_frames - write_pos;
+        if (first > count) first = count;
+        std::memcpy(
+            ring.data() + static_cast<size_t>(write_pos) * kChannels,
+            stereo,
+            static_cast<size_t>(first) * kChannels * sizeof(int16_t));
+        if (first < count) {
+            uint32_t rem = count - first;
+            std::memcpy(
+                ring.data(),
+                stereo + static_cast<size_t>(first) * kChannels,
+                static_cast<size_t>(rem) * kChannels * sizeof(int16_t));
+        }
+        write_pos = (write_pos + count) % capacity_frames;
+        filled = (filled + count > capacity_frames) ? capacity_frames : (filled + count);
     }
-    DWORD wr = WaitForSingleObject(th, 4000);
-    CloseHandle(th);
-    if (wr != WAIT_OBJECT_0) {
-        if (out_hr) *out_hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-        return 0;
+
+    void WriteSilenceLocked(uint32_t count) {
+        if (count == 0 || capacity_frames == 0 || ring.empty()) return;
+        if (count >= capacity_frames) {
+            std::memset(ring.data(), 0, static_cast<size_t>(capacity_frames) * kChannels * sizeof(int16_t));
+            write_pos = 0;
+            filled = capacity_frames;
+            return;
+        }
+        uint32_t first = capacity_frames - write_pos;
+        if (first > count) first = count;
+        std::memset(
+            ring.data() + static_cast<size_t>(write_pos) * kChannels,
+            0,
+            static_cast<size_t>(first) * kChannels * sizeof(int16_t));
+        if (first < count) {
+            uint32_t rem = count - first;
+            std::memset(ring.data(), 0, static_cast<size_t>(rem) * kChannels * sizeof(int16_t));
+        }
+        write_pos = (write_pos + count) % capacity_frames;
+        filled = (filled + count > capacity_frames) ? capacity_frames : (filled + count);
     }
-    if (out_hr) *out_hr = static_cast<int32_t>(arg.hr);
-    return SUCCEEDED(arg.hr) ? 1 : 0;
+
+    void PadGapLocked(int64_t now_qpc, int64_t threshold_ms) {
+        if (last_write_qpc <= 0 || now_qpc <= last_write_qpc || ring.empty()) {
+            last_write_qpc = now_qpc;
+            return;
+        }
+        double dt_s = static_cast<double>(now_qpc - last_write_qpc) / static_cast<double>(QueryQpcFreq());
+        if (dt_s * 1000.0 < static_cast<double>(threshold_ms)) return;
+        double frames_d = dt_s * static_cast<double>(kSampleRate);
+        uint32_t pad = (frames_d >= static_cast<double>(capacity_frames))
+            ? capacity_frames
+            : static_cast<uint32_t>(frames_d);
+        if (pad > 0) WriteSilenceLocked(pad);
+        last_write_qpc = now_qpc;
+    }
+};
+
+struct RenderTapReader {
+    HANDLE file = INVALID_HANDLE_VALUE;
+    HANDLE map = nullptr;
+    void* view = nullptr;
+    SharedRenderHeader* hdr = nullptr;
+    const int16_t* pcm_base = nullptr;
+    HANDLE stop_event = nullptr;
+    HANDLE thread = nullptr;
+    std::atomic<uint32_t> target_cap_frames{kSampleRate * 10};
+    RenderTapSlotBuf slots[kRenderSlots];
+};
+
+static bool OpenRenderRingFile(RenderTapReader* r) {
+    if (r->hdr) return true;
+    wchar_t base[MAX_PATH]{};
+    DWORD n = GetEnvironmentVariableW(L"ProgramData", base, MAX_PATH);
+    if (!n || n >= MAX_PATH) wcscpy(base, L"C:\\ProgramData");
+    wchar_t path[MAX_PATH]{};
+    _snwprintf(path, MAX_PATH, L"%ls\\ClipMic\\MicPlugin\\render_ring.bin", base);
+    path[MAX_PATH - 1] = 0;
+
+    HANDLE hf = CreateFileW(
+        path,
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+
+    LARGE_INTEGER sz{};
+    uint64_t need = static_cast<uint64_t>(kRenderHeaderBytes) + static_cast<uint64_t>(kRenderSlots) * kRenderSlotBytes;
+    if (!GetFileSizeEx(hf, &sz) || static_cast<uint64_t>(sz.QuadPart) < need) {
+        CloseHandle(hf);
+        return false;
+    }
+    HANDLE hm = CreateFileMappingW(hf, nullptr, PAGE_READWRITE, 0, 0, nullptr);
+    if (!hm) {
+        CloseHandle(hf);
+        return false;
+    }
+    void* vw = MapViewOfFile(hm, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (!vw) {
+        CloseHandle(hm);
+        CloseHandle(hf);
+        return false;
+    }
+    auto* h = reinterpret_cast<SharedRenderHeader*>(vw);
+    if (h->magic != kRenderRingMagic || h->version != kRenderRingVersion ||
+        h->slot_count != kRenderSlots || h->slot_frames != kRenderSlotFrames) {
+        UnmapViewOfFile(vw);
+        CloseHandle(hm);
+        CloseHandle(hf);
+        return false;
+    }
+    r->file = hf;
+    r->map = hm;
+    r->view = vw;
+    r->hdr = h;
+    r->pcm_base = reinterpret_cast<const int16_t*>(reinterpret_cast<const BYTE*>(vw) + kRenderHeaderBytes);
+    return true;
 }
 
-__declspec(dllexport) void* procloop_create(uint32_t target_pid, double duration_s, int32_t* out_hr) {
-    if (target_pid == 0 || duration_s <= 0.0) {
-        if (out_hr) *out_hr = E_INVALIDARG;
-        return nullptr;
-    }
+static DWORD WINAPI RenderTapThreadProc(LPVOID param) {
+    auto* r = reinterpret_cast<RenderTapReader*>(param);
+    std::vector<int16_t> scratch;
+    scratch.reserve(4096 * 2);
+    std::vector<int16_t> resamp;
+    resamp.reserve(4096 * 2);
 
-    auto* sess = new ProcLoopSession();
-    sess->pid = static_cast<DWORD>(target_pid);
+    while (true) {
+        DWORD wr = WaitForSingleObject(r->stop_event, 20);
+        if (wr == WAIT_OBJECT_0) break;
+
+        if (!r->hdr) {
+            if (!OpenRenderRingFile(r)) {
+                if (WaitForSingleObject(r->stop_event, 500) == WAIT_OBJECT_0) break;
+                continue;
+            }
+        }
+
+        uint64_t now = GetTickCount64();
+        r->hdr->reader_tick = now;
+        int64_t now_qpc = QueryQpc();
+        uint32_t want_cap = r->target_cap_frames.load(std::memory_order_relaxed);
+        auto* metas = reinterpret_cast<SharedRenderSlotMeta*>(
+            reinterpret_cast<BYTE*>(r->hdr) + kRenderSlotOffset);
+
+        for (uint32_t s = 0; s < kRenderSlots; ++s) {
+            SharedRenderSlotMeta& sm = metas[s];
+            RenderTapSlotBuf& lb = r->slots[s];
+            LONG owner = sm.owner;
+            uint64_t stick = sm.tick;
+            bool live = (owner != 0) && (now >= stick ? (now - stick) < 2500 : true);
+
+            std::lock_guard<std::mutex> lk(lb.mtx);
+            if (!live) {
+                if (lb.active && now > lb.last_active_tick && (now - lb.last_active_tick) > 15000) {
+                    std::vector<int16_t>().swap(lb.ring);
+                    lb.capacity_frames = 0;
+                    lb.write_pos = 0;
+                    lb.filled = 0;
+                    lb.active = false;
+                } else if (lb.active) {
+                    lb.PadGapLocked(now_qpc, 60);
+                }
+                continue;
+            }
+
+            uint32_t gen = sm.generation;
+            uint32_t rate = sm.rate;
+            if (rate < 8000 || rate > 384000) rate = kSampleRate;
+
+            if (!lb.active || lb.generation != gen || lb.ring.empty()) {
+                lb.ring.assign(static_cast<size_t>(want_cap) * kChannels, 0);
+                lb.capacity_frames = want_cap;
+                lb.write_pos = 0;
+                lb.filled = 0;
+                lb.generation = gen;
+                lb.mode = sm.mode;
+                lb.src_rate = rate;
+                lb.shared_read_pos = sm.write_pos;
+                lb.last_write_qpc = now_qpc;
+                lb.last_signal_qpc = sm.last_signal_qpc;
+                lb.active = true;
+            }
+            lb.mode = sm.mode;
+            lb.src_rate = rate;
+            lb.last_active_tick = now;
+
+            uint64_t wp = sm.write_pos;
+            if (wp < lb.shared_read_pos || (wp - lb.shared_read_pos) > kRenderSlotFrames) {
+                uint64_t back = (wp > 2048) ? 2048 : wp;
+                lb.shared_read_pos = wp - back;
+            }
+            uint32_t avail = static_cast<uint32_t>(wp - lb.shared_read_pos);
+            if (avail == 0) {
+                lb.PadGapLocked(now_qpc, 60);
+                continue;
+            }
+
+            scratch.resize(static_cast<size_t>(avail) * kChannels);
+            const int16_t* sring = r->pcm_base + static_cast<size_t>(s) * (kRenderSlotFrames * kChannels);
+            const uint32_t mask = kRenderSlotFrames - 1;
+            uint32_t start = static_cast<uint32_t>(lb.shared_read_pos & mask);
+            uint32_t first = kRenderSlotFrames - start;
+            if (first > avail) first = avail;
+            std::memcpy(
+                scratch.data(),
+                sring + static_cast<size_t>(start) * kChannels,
+                static_cast<size_t>(first) * kChannels * sizeof(int16_t));
+            if (first < avail) {
+                uint32_t rem = avail - first;
+                std::memcpy(
+                    scratch.data() + static_cast<size_t>(first) * kChannels,
+                    sring,
+                    static_cast<size_t>(rem) * kChannels * sizeof(int16_t));
+            }
+            lb.shared_read_pos = wp;
+
+            int64_t sqpc = sm.last_write_qpc;
+            if (sqpc <= 0) sqpc = now_qpc;
+            if (sm.last_signal_qpc > lb.last_signal_qpc) {
+                lb.last_signal_qpc = sm.last_signal_qpc;
+            }
+
+            if (rate == kSampleRate) {
+                lb.PadGapLocked(sqpc, 80);
+                lb.WriteI16Locked(scratch.data(), avail);
+                lb.last_write_qpc = sqpc;
+            } else {
+                uint32_t out_n = static_cast<uint32_t>(
+                    std::llround(static_cast<double>(avail) * (static_cast<double>(kSampleRate) / static_cast<double>(rate))));
+                if (out_n < 1) out_n = 1;
+                resamp.resize(static_cast<size_t>(out_n) * kChannels);
+                double step = (out_n > 1) ? static_cast<double>(avail - 1) / static_cast<double>(out_n - 1) : 0.0;
+                for (uint32_t i = 0; i < out_n; ++i) {
+                    double src_i = i * step;
+                    uint32_t idx0 = static_cast<uint32_t>(src_i);
+                    uint32_t idx1 = (idx0 + 1 < avail) ? (idx0 + 1) : idx0;
+                    float frac = static_cast<float>(src_i - static_cast<double>(idx0));
+                    for (uint32_t c = 0; c < kChannels; ++c) {
+                        float a = static_cast<float>(scratch[static_cast<size_t>(idx0) * kChannels + c]);
+                        float b = static_cast<float>(scratch[static_cast<size_t>(idx1) * kChannels + c]);
+                        resamp[static_cast<size_t>(i) * kChannels + c] = static_cast<int16_t>(std::lrintf(a + (b - a) * frac));
+                    }
+                }
+                lb.PadGapLocked(sqpc, 80);
+                lb.WriteI16Locked(resamp.data(), out_n);
+                lb.last_write_qpc = sqpc;
+            }
+        }
+    }
+    return 0;
+}
+
+static void* StartSession(ProcLoopSession* sess, double duration_s, int32_t* out_hr) {
     uint32_t cap = ClampCapacityFrames(duration_s);
     sess->capacity_frames = cap;
     sess->ring.assign(static_cast<size_t>(cap) * kChannels, 0);
@@ -681,6 +1088,73 @@ __declspec(dllexport) void* procloop_create(uint32_t target_pid, double duration
 
     if (out_hr) *out_hr = S_OK;
     return sess;
+}
+
+}  // namespace
+
+extern "C" {
+
+__declspec(dllexport) int procloop_is_supported(int32_t* out_hr) {
+    ProbeArg arg{};
+    HANDLE th = CreateThread(nullptr, 0, ProbeThreadProc, &arg, 0, nullptr);
+    if (!th) {
+        if (out_hr) *out_hr = HRESULT_FROM_WIN32(GetLastError());
+        return 0;
+    }
+    DWORD wr = WaitForSingleObject(th, 4000);
+    CloseHandle(th);
+    if (wr != WAIT_OBJECT_0) {
+        if (out_hr) *out_hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        return 0;
+    }
+    if (out_hr) *out_hr = static_cast<int32_t>(arg.hr);
+    return SUCCEEDED(arg.hr) ? 1 : 0;
+}
+
+__declspec(dllexport) void* procloop_create(uint32_t target_pid, double duration_s, int32_t* out_hr) {
+    if (target_pid == 0 || duration_s <= 0.0) {
+        if (out_hr) *out_hr = E_INVALIDARG;
+        return nullptr;
+    }
+    auto* sess = new ProcLoopSession();
+    sess->kind = SESSION_PROCLOOP;
+    sess->pid = static_cast<DWORD>(target_pid);
+    return StartSession(sess, duration_s, out_hr);
+}
+
+__declspec(dllexport) void* procloop_create_device(
+    const wchar_t* endpoint_id,
+    uint32_t role,
+    double duration_s,
+    int32_t* out_hr) {
+    if (duration_s <= 0.0) {
+        if (out_hr) *out_hr = E_INVALIDARG;
+        return nullptr;
+    }
+    auto* sess = new ProcLoopSession();
+    sess->kind = SESSION_DEVICE_LOOPBACK;
+    sess->role = role;
+    if (endpoint_id && endpoint_id[0]) {
+        sess->endpoint_id = endpoint_id;
+    }
+    return StartSession(sess, duration_s, out_hr);
+}
+
+__declspec(dllexport) void* procloop_create_mic(
+    const wchar_t* endpoint_id,
+    double duration_s,
+    int32_t* out_hr) {
+    if (duration_s <= 0.0) {
+        if (out_hr) *out_hr = E_INVALIDARG;
+        return nullptr;
+    }
+    auto* sess = new ProcLoopSession();
+    sess->kind = SESSION_MIC_CAPTURE;
+    sess->role = 0;
+    if (endpoint_id && endpoint_id[0]) {
+        sess->endpoint_id = endpoint_id;
+    }
+    return StartSession(sess, duration_s, out_hr);
 }
 
 __declspec(dllexport) uint32_t procloop_snapshot(
@@ -809,6 +1283,142 @@ __declspec(dllexport) void procloop_destroy(void* handle) {
     if (sess->ready_event) CloseHandle(sess->ready_event);
     if (sess->init_done_event) CloseHandle(sess->init_done_event);
     delete sess;
+}
+
+__declspec(dllexport) void* rendertap_create(double duration_s) {
+    if (duration_s <= 0.0) return nullptr;
+    auto* r = new RenderTapReader();
+    r->target_cap_frames.store(ClampCapacityFrames(duration_s), std::memory_order_relaxed);
+    r->stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!r->stop_event) {
+        delete r;
+        return nullptr;
+    }
+    r->thread = CreateThread(nullptr, 0, RenderTapThreadProc, r, 0, nullptr);
+    if (!r->thread) {
+        CloseHandle(r->stop_event);
+        delete r;
+        return nullptr;
+    }
+    return r;
+}
+
+__declspec(dllexport) int rendertap_resize(void* handle, double duration_s) {
+    if (!handle || duration_s <= 0.0) return 0;
+    auto* r = reinterpret_cast<RenderTapReader*>(handle);
+    uint32_t new_cap = ClampCapacityFrames(duration_s);
+    r->target_cap_frames.store(new_cap, std::memory_order_relaxed);
+    for (uint32_t s = 0; s < kRenderSlots; ++s) {
+        RenderTapSlotBuf& lb = r->slots[s];
+        std::lock_guard<std::mutex> lk(lb.mtx);
+        if (lb.ring.empty() || lb.capacity_frames == new_cap) continue;
+        uint32_t keep = (lb.filled > new_cap) ? new_cap : lb.filled;
+        std::vector<int16_t> nr(static_cast<size_t>(new_cap) * kChannels, 0);
+        if (keep > 0 && lb.capacity_frames > 0) {
+            uint32_t old_cap = lb.capacity_frames;
+            uint32_t start = (lb.write_pos + old_cap - keep) % old_cap;
+            uint32_t first = old_cap - start;
+            if (first > keep) first = keep;
+            std::memcpy(
+                nr.data(),
+                lb.ring.data() + static_cast<size_t>(start) * kChannels,
+                static_cast<size_t>(first) * kChannels * sizeof(int16_t));
+            if (first < keep) {
+                uint32_t rem = keep - first;
+                std::memcpy(
+                    nr.data() + static_cast<size_t>(first) * kChannels,
+                    lb.ring.data(),
+                    static_cast<size_t>(rem) * kChannels * sizeof(int16_t));
+            }
+        }
+        lb.ring.swap(nr);
+        lb.capacity_frames = new_cap;
+        lb.filled = keep;
+        lb.write_pos = (keep < new_cap) ? keep : 0;
+    }
+    return 1;
+}
+
+__declspec(dllexport) uint32_t rendertap_active_mask(void* handle) {
+    if (!handle) return 0;
+    auto* r = reinterpret_cast<RenderTapReader*>(handle);
+    uint32_t mask = 0;
+    for (uint32_t s = 0; s < kRenderSlots; ++s) {
+        std::lock_guard<std::mutex> lk(r->slots[s].mtx);
+        if (r->slots[s].active && r->slots[s].filled > 0) {
+            mask |= (1u << s);
+        }
+    }
+    return mask;
+}
+
+__declspec(dllexport) uint32_t rendertap_snapshot_slot(
+    void* handle,
+    uint32_t slot_idx,
+    float* out_buf,
+    uint32_t max_frames,
+    uint32_t* out_mode,
+    uint32_t* out_sample_rate,
+    int64_t* out_end_qpc,
+    int64_t* out_qpc_freq,
+    int64_t* out_ms_since_signal) {
+    if (!handle || slot_idx >= kRenderSlots) return 0;
+    auto* r = reinterpret_cast<RenderTapReader*>(handle);
+    RenderTapSlotBuf& lb = r->slots[slot_idx];
+    std::lock_guard<std::mutex> lk(lb.mtx);
+    if (!lb.active || lb.ring.empty() || lb.filled == 0) return 0;
+
+    int64_t now_qpc = QueryQpc();
+    lb.PadGapLocked(now_qpc, 30);
+
+    if (out_mode) *out_mode = lb.mode;
+    if (out_sample_rate) *out_sample_rate = kSampleRate;
+    if (out_end_qpc) *out_end_qpc = lb.last_write_qpc;
+    if (out_qpc_freq) *out_qpc_freq = QueryQpcFreq();
+    if (out_ms_since_signal) {
+        if (lb.last_signal_qpc <= 0) *out_ms_since_signal = -1;
+        else if (now_qpc <= lb.last_signal_qpc) *out_ms_since_signal = 0;
+        else *out_ms_since_signal = ((now_qpc - lb.last_signal_qpc) * 1000LL) / QueryQpcFreq();
+    }
+
+    uint32_t avail = lb.filled;
+    if (!out_buf || max_frames == 0) return avail;
+    uint32_t take = (avail > max_frames) ? max_frames : avail;
+    uint32_t cap = lb.capacity_frames;
+    uint32_t start = (lb.write_pos + cap - take) % cap;
+    uint32_t first = cap - start;
+    if (first > take) first = take;
+    constexpr float kInv32768 = 1.0f / 32768.0f;
+    const int16_t* src1 = lb.ring.data() + static_cast<size_t>(start) * kChannels;
+    size_t first_samples = static_cast<size_t>(first) * kChannels;
+    for (size_t i = 0; i < first_samples; ++i) {
+        out_buf[i] = static_cast<float>(src1[i]) * kInv32768;
+    }
+    if (first < take) {
+        uint32_t rem = take - first;
+        const int16_t* src2 = lb.ring.data();
+        float* dst2 = out_buf + first_samples;
+        size_t rem_samples = static_cast<size_t>(rem) * kChannels;
+        for (size_t i = 0; i < rem_samples; ++i) {
+            dst2[i] = static_cast<float>(src2[i]) * kInv32768;
+        }
+    }
+    return take;
+}
+
+__declspec(dllexport) void rendertap_destroy(void* handle) {
+    if (!handle) return;
+    auto* r = reinterpret_cast<RenderTapReader*>(handle);
+    if (r->stop_event) SetEvent(r->stop_event);
+    if (r->thread) {
+        WaitForSingleObject(r->thread, 2500);
+        CloseHandle(r->thread);
+    }
+    if (r->stop_event) CloseHandle(r->stop_event);
+    if (r->view) UnmapViewOfFile(r->view);
+    if (r->map) CloseHandle(r->map);
+    if (r->file != INVALID_HANDLE_VALUE) CloseHandle(r->file);
+    delete r;
 }
 
 }  // extern "C"

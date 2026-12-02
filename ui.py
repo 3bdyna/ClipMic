@@ -4004,6 +4004,7 @@ class MainWindow(QMainWindow):
     stop_audio_requested = Signal()
     clip_playback_done = Signal(int)
     loopback_status_changed = Signal(str, str)
+    render_device_changed = Signal()
     buffer_duration_changed = Signal(int)
     language_changed = Signal(str)
 
@@ -4164,6 +4165,32 @@ class MainWindow(QMainWindow):
         self._lang_btn.clicked.connect(self._on_toggle_language)
         top.addWidget(self._lang_btn)
         root.addLayout(top)
+
+        # Impossible-to-miss banner when active headset does not have Pre-Mix Clean Voice enabled
+        self._render_apo_banner = QFrame()
+        self._render_apo_banner.setObjectName("RenderApoBanner")
+        self._render_apo_banner.setStyleSheet(
+            "QFrame#RenderApoBanner { background-color: #2b2112; border: 1px solid #6b4c1a; border-radius: 7px; }"
+        )
+        rb_lay = QHBoxLayout(self._render_apo_banner)
+        rb_lay.setContentsMargins(12, 7, 10, 7)
+        rb_lay.setSpacing(10)
+        self._render_banner_dot = QFrame()
+        self._render_banner_dot.setFixedSize(8, 8)
+        self._render_banner_dot.setStyleSheet("background-color: #fbbf24; border-radius: 4px; border: none;")
+        self._render_banner_lbl = QLabel()
+        self._render_banner_lbl.setWordWrap(True)
+        self._render_banner_lbl.setStyleSheet("color: #fde68a; font-size: 12px; font-weight: 600; background: transparent;")
+        self._render_banner_btn = QPushButton(t("main.render_banner_enable_btn"))
+        self._render_banner_btn.setObjectName("Primary")
+        self._render_banner_btn.setMinimumHeight(28)
+        self._render_banner_btn.clicked.connect(self._on_render_banner_action)
+        rb_lay.addWidget(self._render_banner_dot)
+        rb_lay.addWidget(self._render_banner_lbl, 1)
+        rb_lay.addWidget(self._render_banner_btn)
+        self._render_apo_banner.setVisible(False)
+        self._render_banner_mode: str = "enable"  # "enable" | "sound_settings"
+        root.addWidget(self._render_apo_banner)
 
         # Instant Capture, Global Stop Bar & OLED Telemetry Strip
         cap_card = QFrame()
@@ -4581,6 +4608,11 @@ class MainWindow(QMainWindow):
         self.stop_audio_requested.connect(self.stop_all_audio)
         self.clip_playback_done.connect(self._on_clip_playback_done)
         self.loopback_status_changed.connect(self._on_loopback_status_changed)
+        self.render_device_changed.connect(self._refresh_status)
+        if hasattr(self._ring, "set_render_device_changed_callback"):
+            self._ring.set_render_device_changed_callback(
+                lambda: self.render_device_changed.emit()
+            )
         self.retranslate_ui()
         self._apply_min_window_size(self._setup_toggle_btn.isChecked())
 
@@ -4812,6 +4844,8 @@ class MainWindow(QMainWindow):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._tray_trim_timer.stop()
+        if hasattr(self._ring, "set_idle_mode"):
+            self._ring.set_idle_mode(False)
         if not getattr(self, "_dark_titlebar_applied", False):
             self._dark_titlebar_applied = True
             apply_dark_titlebar(self)
@@ -4820,6 +4854,8 @@ class MainWindow(QMainWindow):
     def hideEvent(self, event) -> None:
         self.restore_bg_audio()
         self._pause_ui_timers()
+        if hasattr(self._ring, "set_idle_mode"):
+            self._ring.set_idle_mode(True)
         self._tray_trim_timer.start()
         super().hideEvent(event)
 
@@ -5402,6 +5438,43 @@ class MainWindow(QMainWindow):
         self._on_save_state(self._config, self._clips)
         if hasattr(self._ring, "set_clean_game_voice"):
             self._ring.set_clean_game_voice(bool(checked))
+        self._refresh_render_banner()
+
+    def _on_render_banner_action(self) -> None:
+        if self._render_banner_mode == "sound_settings":
+            try:
+                os.startfile("ms-settings:sound")
+            except Exception:
+                pass
+            return
+        self._start_apo_action("install-render", None, "main.render_enabling", "main.render_status_enabling")
+
+    def _refresh_render_banner(self) -> None:
+        """Show a clear inline banner whenever the active headset does not have Pre-Mix Clean Voice enabled."""
+        if not hasattr(self, "_render_apo_banner"):
+            return
+        if not bool(self._config.get("clean_game_voice", True)):
+            self._render_apo_banner.setVisible(False)
+            return
+        try:
+            rst = apo_setup.get_render_status()
+        except Exception:
+            self._render_apo_banner.setVisible(False)
+            return
+        if rst.get("active") or not rst.get("dll_built") or not rst.get("target_guids"):
+            self._render_apo_banner.setVisible(False)
+            return
+        dev_name = rst.get("active_headset_name") or t("main.loopback_default")
+        if rst.get("enhancements_disabled"):
+            self._render_banner_mode = "sound_settings"
+            self._render_banner_lbl.setText(t("main.render_banner_enh_off", device=dev_name))
+            self._render_banner_btn.setText(t("main.render_banner_sound_btn"))
+        else:
+            self._render_banner_mode = "enable"
+            self._render_banner_lbl.setText(t("main.render_banner_missing", device=dev_name))
+            self._render_banner_btn.setText(t("main.render_banner_enable_btn"))
+        self._render_banner_btn.setEnabled(self._apo_worker is None or not self._apo_worker.isRunning())
+        self._render_apo_banner.setVisible(True)
 
     def _on_loopback_changed(self) -> None:
         dev = self._loopback_combo.currentData()
@@ -5525,6 +5598,7 @@ class MainWindow(QMainWindow):
         if time.monotonic() >= self._status_override_until:
             self._status_bar_lbl.setStyleSheet(f"color: #848a94; font-family: {_MONO_FONT}; font-size: 11px;")
             self._status_bar_lbl.setText(t("main.status_bar", buf_state=buf_state, device=cap_dev, mic=mic_label, mode=mode_lbl))
+        self._refresh_render_banner()
 
     def restore_all_mics_action(self) -> None:
         self._start_apo_action("restore-all", None, "main.restoring", "main.apo_status_restoring")

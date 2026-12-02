@@ -32,14 +32,19 @@ except ImportError:
     _paths = None
 
 CLSID_CLIPMIC = "{A4E7B219-8F3C-4D6A-9E12-7B5C1D3F8A42}"
+CLSID_CLIPMIC_RENDER = "{B7F3C421-9A4E-4B8D-8C21-3E6F9A2D5B74}"
 IID_IAPO = "{FD7F2B29-24D0-4B5C-B177-592C39F9CA10}"
 FX_ASSOC_DEFAULT = "{11111111-1111-1111-1111-111111111111}"
 
 STATE_ROOT = r"SOFTWARE\ClipMic\MicPlugin"
 ENDPOINTS_KEY = rf"{STATE_ROOT}\Endpoints"
+RENDER_ENDPOINTS_KEY = rf"{STATE_ROOT}\RenderEndpoints"
 CAPTURE_ROOT = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture"
+RENDER_ROOT = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render"
 CLSID_KEY = rf"SOFTWARE\Classes\CLSID\{CLSID_CLIPMIC}"
 APO_REG_KEY = rf"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{CLSID_CLIPMIC}"
+RENDER_CLSID_KEY = rf"SOFTWARE\Classes\CLSID\{CLSID_CLIPMIC_RENDER}"
+RENDER_APO_REG_KEY = rf"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{CLSID_CLIPMIC_RENDER}"
 
 FX_FMT = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},%d"
 MODES_FMT = "{d3993a3f-99c2-4402-b5ec-a92a0367664b},%d"
@@ -63,12 +68,16 @@ PKEY_DEVICE_DESC = "{b3f8fa53-0004-438e-9003-51a46e139bfc},6"
 MODE_DEFAULT = "{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}"
 MODE_COMMS = "{98951333-B9CD-48B1-A0A3-FF40682D73F7}"
 MODE_SPEECH = "{FC1CFC9B-B9D6-4CFA-B5E0-4BB2166878B2}"
+MODE_MEDIA = "{4780004E-7133-41D8-8C74-660DADD2C0EE}"
+MODE_MOVIE = "{B26FEB0D-EC94-477C-9494-D1AB8E753F6E}"
 APO_MODES = [MODE_DEFAULT, MODE_COMMS, MODE_SPEECH]
+RENDER_APO_MODES = [MODE_DEFAULT, MODE_COMMS, MODE_SPEECH, MODE_MEDIA, MODE_MOVIE]
 
 DATA_DIR = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "ClipMic" / "MicPlugin"
 INSTALL_DIR = DATA_DIR
 INSTALL_DLL = INSTALL_DIR / "clipmic_apo.dll"
 RING_PATH = DATA_DIR / "ring.bin"
+RENDER_RING_PATH = DATA_DIR / "render_ring.bin"
 LOCAL_DLL = Path(__file__).resolve().parent / "clipmic_apo.dll"
 
 RING_MAGIC = 0x434D5043  # "CPMC"
@@ -77,6 +86,15 @@ RING_RATE = 48000
 RING_CAPACITY = 65536
 HEADER_BYTES = 4096
 HEADER_FMT = "<IIIIQQIIffIIII"
+
+RENDER_RING_MAGIC = 0x434D524E  # "CMRN"
+RENDER_RING_VERSION = 1
+RENDER_SLOTS = 8
+RENDER_SLOT_FRAMES = 65536
+RENDER_SLOT_BYTES = RENDER_SLOT_FRAMES * 2 * 2
+RENDER_HEADER_BYTES = 4096
+RENDER_TOTAL_BYTES = RENDER_HEADER_BYTES + RENDER_SLOTS * RENDER_SLOT_BYTES
+RENDER_HEADER_FMT = "<IIIIIIQ"
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
@@ -173,11 +191,11 @@ def _strip_clsid(val: object, clsid: str = CLSID_CLIPMIC):
     return val
 
 
-def list_capture_endpoints() -> list[dict]:
-    """Enumerate active Windows capture (microphone) endpoints from the registry (read-only)."""
+def _list_mmdevice_endpoints(root_key: str) -> list[dict]:
+    """Enumerate active Windows MMDevice endpoints under root_key (read-only)."""
     results: list[dict] = []
     try:
-        root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, CAPTURE_ROOT, 0, winreg.KEY_READ)
+        root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, root_key, 0, winreg.KEY_READ)
     except OSError:
         return results
     with root:
@@ -216,6 +234,144 @@ def list_capture_endpoints() -> list[dict]:
             except OSError:
                 continue
     return results
+
+
+def list_capture_endpoints() -> list[dict]:
+    """Enumerate active Windows capture (microphone) endpoints from the registry (read-only)."""
+    return _list_mmdevice_endpoints(CAPTURE_ROOT)
+
+
+def list_render_endpoints() -> list[dict]:
+    """Enumerate active Windows render (headset/speaker) endpoints from the registry (read-only)."""
+    return _list_mmdevice_endpoints(RENDER_ROOT)
+
+
+def _extract_endpoint_guid(endpoint_id: Optional[str]) -> Optional[str]:
+    if not endpoint_id:
+        return None
+    text = str(endpoint_id).strip()
+    if "." in text:
+        tail = text.rsplit(".", 1)[-1].strip()
+        if tail.startswith("{") and tail.endswith("}"):
+            return tail
+    if text.startswith("{") and text.endswith("}"):
+        return text
+    return None
+
+
+def get_default_render_guids() -> list[str]:
+    """Return deduplicated GUIDs for Windows default eConsole (Game) and eCommunications (Chat) render devices."""
+    guids: list[str] = []
+    seen: set[str] = set()
+    try:
+        import comtypes
+        from audio_buffer import CLSID_MMDeviceEnumerator, IMMDeviceEnumerator
+
+        coinit = False
+        try:
+            comtypes.CoInitialize()
+            coinit = True
+        except OSError:
+            pass
+        try:
+            enum = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, IMMDeviceEnumerator, comtypes.CLSCTX_ALL)
+            for role in (0, 2):  # eConsole, eCommunications
+                try:
+                    dev = enum.GetDefaultAudioEndpoint(0, role)
+                    g = _extract_endpoint_guid(dev.GetId())
+                    if g and g.lower() not in seen:
+                        seen.add(g.lower())
+                        guids.append(g)
+                except Exception:
+                    continue
+        finally:
+            if coinit:
+                try:
+                    comtypes.CoUninitialize()
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    if not guids:
+        eps = list_render_endpoints()
+        if eps:
+            guids.append(eps[0]["guid"])
+    return guids
+
+
+def get_render_status(endpoint_guids: Optional[list[str]] = None) -> dict:
+    """Return Pre-Mix Render SFX APO status on the active headset endpoint(s) without modifying anything."""
+    dll_built = find_source_dll() is not None
+    dll_installed = INSTALL_DLL.is_file()
+    render_ring_ready = False
+    try:
+        render_ring_ready = RENDER_RING_PATH.is_file() and RENDER_RING_PATH.stat().st_size == RENDER_TOTAL_BYTES
+    except OSError:
+        render_ring_ready = False
+
+    com_ok = False
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, rf"{RENDER_CLSID_KEY}\InprocServer32", 0, winreg.KEY_READ):
+            com_ok = True
+    except OSError:
+        pass
+
+    installed_endpoints: list[str] = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, RENDER_ENDPOINTS_KEY, 0, winreg.KEY_READ) as ek:
+            i = 0
+            while True:
+                try:
+                    installed_endpoints.append(winreg.EnumKey(ek, i))
+                    i += 1
+                except OSError:
+                    break
+    except OSError:
+        pass
+
+    targets = list(endpoint_guids) if endpoint_guids is not None else get_default_render_guids()
+    render_eps = list_render_endpoints()
+    name_by_guid = {e["guid"].lower(): e["name"] for e in render_eps}
+    active_guids: list[str] = []
+    missing_guids: list[str] = []
+    enhancements_disabled = False
+
+    for target in targets:
+        on_target = False
+        try:
+            fx_path = rf"{RENDER_ROOT}\{target}\FxProperties"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, fx_path, 0, winreg.KEY_READ) as fx:
+                dis_existed, _, dis_val = _read_reg_value(fx, PKEY_DISABLE_SYSFX)
+                if dis_existed and isinstance(dis_val, int) and dis_val != 0:
+                    enhancements_disabled = True
+                for pid in (COMP_SFX, SFX):
+                    existed, _, val = _read_reg_value(fx, FX_FMT % pid)
+                    modes_ok, _, _ = _read_reg_value(fx, PKEY_MODES_SFX)
+                    if existed and modes_ok and _val_contains_clsid(val, CLSID_CLIPMIC_RENDER):
+                        on_target = True
+                        break
+        except OSError:
+            pass
+        if on_target:
+            active_guids.append(target)
+        else:
+            missing_guids.append(target)
+
+    primary_name = name_by_guid.get(targets[0].lower(), targets[0]) if targets else ""
+    all_targets_active = bool(targets) and not missing_guids
+    return {
+        "dll_built": dll_built,
+        "dll_installed": dll_installed,
+        "com_registered": com_ok,
+        "render_ring_ready": render_ring_ready,
+        "target_guids": targets,
+        "active_guids": active_guids,
+        "missing_guids": missing_guids,
+        "installed_endpoints": installed_endpoints,
+        "active_headset_name": primary_name,
+        "enhancements_disabled": enhancements_disabled,
+        "active": bool(dll_installed and com_ok and render_ring_ready and all_targets_active and not enhancements_disabled),
+    }
 
 
 def _read_reg_value(key, name: str) -> tuple[bool, Optional[int], object]:
@@ -487,10 +643,17 @@ def _sha256_file(path: Path) -> str:
 
 def _is_install_up_to_date(src_dll: Path) -> bool:
     expected_ring_bytes = HEADER_BYTES + RING_CAPACITY * 4
-    if not DATA_DIR.is_dir() or not RING_PATH.is_file() or not INSTALL_DLL.is_file():
+    if (
+        not DATA_DIR.is_dir()
+        or not RING_PATH.is_file()
+        or not RENDER_RING_PATH.is_file()
+        or not INSTALL_DLL.is_file()
+    ):
         return False
     try:
         if RING_PATH.stat().st_size != expected_ring_bytes:
+            return False
+        if RENDER_RING_PATH.stat().st_size != RENDER_TOTAL_BYTES:
             return False
         return _sha256_file(src_dll) == _sha256_file(INSTALL_DLL)
     except OSError:
@@ -538,6 +701,23 @@ def _ensure_data_dir_and_ring() -> None:
     # ring.bin: writable by audiodg.exe (S-1-5-19 + S-1-5-33) AND the current user (Authenticated Users)
     _run_hidden([
         "icacls", str(RING_PATH),
+        "/inheritance:r",
+        "/grant", "*S-1-5-18:F",
+        "/grant", "*S-1-5-32-544:F",
+        "/grant", "*S-1-5-19:M",
+        "/grant", "*S-1-5-33:M",
+        "/grant", "*S-1-5-11:M",
+    ])
+    rbuf = bytearray(RENDER_TOTAL_BYTES)
+    struct.pack_into(
+        RENDER_HEADER_FMT, rbuf, 0,
+        RENDER_RING_MAGIC, RENDER_RING_VERSION, RENDER_SLOTS, RENDER_SLOT_FRAMES,
+        0, 0, 0,
+    )
+    if not RENDER_RING_PATH.exists() or RENDER_RING_PATH.stat().st_size != RENDER_TOTAL_BYTES:
+        RENDER_RING_PATH.write_bytes(rbuf)
+    _run_hidden([
+        "icacls", str(RENDER_RING_PATH),
         "/inheritance:r",
         "/grant", "*S-1-5-18:F",
         "/grant", "*S-1-5-32-544:F",
@@ -619,38 +799,149 @@ def _backup_endpoint(endpoint_guid: str, fx: _BackupKey) -> dict:
 
 
 def _register_com() -> None:
-    with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, CLSID_KEY, 0, winreg.KEY_WRITE) as k:
-        winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "ClipMic Direct Mic APO")
-    with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, rf"{CLSID_KEY}\InprocServer32", 0, winreg.KEY_WRITE) as k:
-        winreg.SetValueEx(k, "", 0, winreg.REG_SZ, str(INSTALL_DLL))
-        winreg.SetValueEx(k, "ThreadingModel", 0, winreg.REG_SZ, "Both")
-    with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, APO_REG_KEY, 0, winreg.KEY_WRITE) as k:
-        winreg.SetValueEx(k, "FriendlyName", 0, winreg.REG_SZ, "ClipMic Direct Mic APO")
-        winreg.SetValueEx(k, "Copyright", 0, winreg.REG_SZ, "ClipMic contributors (GPLv3)")
-        winreg.SetValueEx(k, "MajorVersion", 0, winreg.REG_DWORD, 1)
-        winreg.SetValueEx(k, "MinorVersion", 0, winreg.REG_DWORD, 0)
-        winreg.SetValueEx(k, "Flags", 0, winreg.REG_DWORD, 14)
-        winreg.SetValueEx(k, "MinInputConnections", 0, winreg.REG_DWORD, 1)
-        winreg.SetValueEx(k, "MaxInputConnections", 0, winreg.REG_DWORD, 1)
-        winreg.SetValueEx(k, "MinOutputConnections", 0, winreg.REG_DWORD, 1)
-        winreg.SetValueEx(k, "MaxOutputConnections", 0, winreg.REG_DWORD, 1)
-        winreg.SetValueEx(k, "MaxInstances", 0, winreg.REG_DWORD, 0xFFFFFFFF)
-        winreg.SetValueEx(k, "NumAPOInterfaces", 0, winreg.REG_DWORD, 1)
-        winreg.SetValueEx(k, "APOInterface0", 0, winreg.REG_SZ, IID_IAPO)
+    for clsid_key, apo_reg_key, friendly in (
+        (CLSID_KEY, APO_REG_KEY, "ClipMic Direct Mic APO"),
+        (RENDER_CLSID_KEY, RENDER_APO_REG_KEY, "ClipMic Pre-Mix Voice Tap APO"),
+    ):
+        with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, clsid_key, 0, winreg.KEY_WRITE) as k:
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, friendly)
+        with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, rf"{clsid_key}\InprocServer32", 0, winreg.KEY_WRITE) as k:
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, str(INSTALL_DLL))
+            winreg.SetValueEx(k, "ThreadingModel", 0, winreg.REG_SZ, "Both")
+        with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, apo_reg_key, 0, winreg.KEY_WRITE) as k:
+            winreg.SetValueEx(k, "FriendlyName", 0, winreg.REG_SZ, friendly)
+            winreg.SetValueEx(k, "Copyright", 0, winreg.REG_SZ, "ClipMic contributors (GPLv3)")
+            winreg.SetValueEx(k, "MajorVersion", 0, winreg.REG_DWORD, 1)
+            winreg.SetValueEx(k, "MinorVersion", 0, winreg.REG_DWORD, 0)
+            winreg.SetValueEx(k, "Flags", 0, winreg.REG_DWORD, 14)
+            winreg.SetValueEx(k, "MinInputConnections", 0, winreg.REG_DWORD, 1)
+            winreg.SetValueEx(k, "MaxInputConnections", 0, winreg.REG_DWORD, 1)
+            winreg.SetValueEx(k, "MinOutputConnections", 0, winreg.REG_DWORD, 1)
+            winreg.SetValueEx(k, "MaxOutputConnections", 0, winreg.REG_DWORD, 1)
+            winreg.SetValueEx(k, "MaxInstances", 0, winreg.REG_DWORD, 0xFFFFFFFF)
+            winreg.SetValueEx(k, "NumAPOInterfaces", 0, winreg.REG_DWORD, 1)
+            winreg.SetValueEx(k, "APOInterface0", 0, winreg.REG_SZ, IID_IAPO)
 
 
-def _merge_modes(existing: object) -> list[str]:
+def _merge_modes(existing: object, target_modes: Optional[list[str]] = None) -> list[str]:
     modes: list[str] = []
     if isinstance(existing, list):
         modes.extend([m for m in existing if isinstance(m, str) and m.strip()])
     elif isinstance(existing, str) and existing.strip():
         modes.append(existing.strip())
     low = {m.lower() for m in modes}
-    for m in APO_MODES:
+    for m in (target_modes or APO_MODES):
         if m.lower() not in low:
             modes.append(m)
             low.add(m.lower())
     return modes
+
+
+def _backup_render_endpoint(endpoint_guid: str, fx: _BackupKey) -> dict:
+    """Back up original Render FxProperties before modification (never overwrites existing backup)."""
+    ep_state_path = rf"{RENDER_ENDPOINTS_KEY}\{endpoint_guid}"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, ep_state_path, 0, winreg.KEY_READ) as ek:
+            raw_json, _ = winreg.QueryValueEx(ek, "BackupJson")
+            data = json.loads(raw_json)
+            if isinstance(data, dict):
+                return data
+    except (OSError, json.JSONDecodeError):
+        pass
+
+    bak_file = DATA_DIR / f"backup_render_{endpoint_guid}.json"
+    if bak_file.is_file():
+        try:
+            data = json.loads(bak_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, ep_state_path, 0, winreg.KEY_WRITE) as ek:
+                    winreg.SetValueEx(ek, "BackupJson", 0, winreg.REG_SZ, json.dumps(data))
+                return data
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    tracked = (
+        PKEY_FX_SFX, PKEY_FX_COMP_SFX, PKEY_FX_LFX, PKEY_MODES_SFX,
+        PKEY_FX_ASSOC, PKEY_DISABLE_SYSFX,
+    )
+    backup: dict[str, dict] = {}
+    for prop in tracked:
+        res = fx.get(prop)
+        if res is None:
+            backup[prop] = {"existed": False, "type": None, "value": None}
+        else:
+            val, rtype = res
+            cleaned = _strip_clsid(val, CLSID_CLIPMIC_RENDER)
+            if cleaned is None:
+                backup[prop] = {"existed": False, "type": None, "value": None}
+            else:
+                backup[prop] = {"existed": True, "type": rtype, "value": cleaned}
+    backup["__fx_created__"] = {"existed": not fx.created, "type": None, "value": fx.created}
+
+    def _first_render_vendor(info: dict) -> str:
+        if not info or not info.get("existed"):
+            return ""
+        v = info.get("value")
+        skip = {CLSID_CLIPMIC.lower(), CLSID_CLIPMIC_RENDER.lower()}
+        if isinstance(v, str) and v.strip() and v.strip().lower() not in skip:
+            return v.strip()
+        if isinstance(v, list):
+            for item in v:
+                if isinstance(item, str) and item.strip() and item.strip().lower() not in skip:
+                    return item.strip()
+        return ""
+
+    orig_sfx = (
+        _first_render_vendor(backup[PKEY_FX_SFX])
+        or _first_render_vendor(backup[PKEY_FX_COMP_SFX])
+        or _first_render_vendor(backup[PKEY_FX_LFX])
+    )
+    with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, ep_state_path, 0, winreg.KEY_WRITE) as ek:
+        if orig_sfx:
+            winreg.SetValueEx(ek, "Original", 0, winreg.REG_SZ, orig_sfx)
+        winreg.SetValueEx(ek, "BackupJson", 0, winreg.REG_SZ, json.dumps(backup))
+
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    bak_file.write_text(json.dumps(backup, indent=2), encoding="utf-8")
+    return backup
+
+
+def _write_render_sfx_slot(endpoint_guid: str, notes: Optional[list[str]] = None) -> str:
+    fx_path = rf"{RENDER_ROOT}\{endpoint_guid}\FxProperties"
+    with _BackupKey(fx_path, create=True) as fx:
+        _backup_render_endpoint(endpoint_guid, fx)
+
+        cur_dis = fx.get(PKEY_DISABLE_SYSFX)
+        if cur_dis is not None and isinstance(cur_dis[0], int) and cur_dis[0] != 0:
+            fx.set(PKEY_DISABLE_SYSFX, winreg.REG_DWORD, 0)
+            if notes is not None:
+                notes.append(f"INFO: Auto-enabled headset Audio Enhancements on {endpoint_guid}")
+
+        if fx.get(PKEY_FX_ASSOC) is None:
+            fx.set(PKEY_FX_ASSOC, winreg.REG_SZ, FX_ASSOC_DEFAULT)
+
+        cur_modes = fx.get(PKEY_MODES_SFX)
+        modes = _merge_modes(cur_modes[0] if cur_modes else None, RENDER_APO_MODES)
+        cur_comp = fx.get(PKEY_FX_COMP_SFX)
+        cur_sfx = fx.get(PKEY_FX_SFX)
+
+        if cur_comp is not None and isinstance(cur_comp[0], list):
+            chain = list(_strip_clsid(cur_comp[0], CLSID_CLIPMIC_RENDER) or [])
+            chain.append(CLSID_CLIPMIC_RENDER)
+            fx.set(PKEY_FX_COMP_SFX, winreg.REG_MULTI_SZ, chain)
+            fx.set(PKEY_MODES_SFX, winreg.REG_MULTI_SZ, modes)
+            return "SFX-Composite"
+
+        if cur_sfx is not None and cur_sfx[1] == winreg.REG_MULTI_SZ and isinstance(cur_sfx[0], list):
+            chain = list(_strip_clsid(cur_sfx[0], CLSID_CLIPMIC_RENDER) or [])
+            chain.append(CLSID_CLIPMIC_RENDER)
+            fx.set(PKEY_FX_SFX, winreg.REG_MULTI_SZ, chain)
+            fx.set(PKEY_MODES_SFX, winreg.REG_MULTI_SZ, modes)
+            return "SFX"
+
+        fx.set(PKEY_FX_SFX, winreg.REG_SZ, CLSID_CLIPMIC_RENDER)
+        fx.set(PKEY_MODES_SFX, winreg.REG_MULTI_SZ, modes)
+        return "SFX"
 
 
 def _write_slot(endpoint_guid: str, slot: int, notes: Optional[list[str]] = None) -> str:
@@ -772,6 +1063,15 @@ def install_apo(
 
         t0 = time.perf_counter()
         slot_used = _write_slot(endpoint_guid, EFX, notes=notes)
+        # Also automatically install Pre-Mix Render SFX on active headset endpoint(s) in the same UAC pass
+        for rguid in get_default_render_guids():
+            try:
+                rslot = _write_render_sfx_slot(rguid, notes=notes)
+                if notes is not None:
+                    notes.append(f"INFO: Installed Pre-Mix Voice Tap ({rslot}) on headset {rguid}")
+            except Exception as exc:
+                if notes is not None:
+                    notes.append(f"WARN: Headset Pre-Mix install skipped on {rguid}: {exc}")
         if timings_ms is not None:
             timings_ms["write_slot_ms"] = (time.perf_counter() - t0) * 1000.0
     finally:
@@ -782,6 +1082,183 @@ def install_apo(
             timings_ms["total_ms"] = (time.perf_counter() - t_total) * 1000.0
 
     return slot_used
+
+
+def install_render_apo(
+    endpoint_guids: Optional[list[str]] = None,
+    timings_ms: Optional[dict[str, float]] = None,
+    notes: Optional[list[str]] = None,
+) -> list[str]:
+    """Install Pre-Mix Render SFX APO on active headset endpoint(s) (1 UAC click)."""
+    if not is_admin():
+        raise PermissionError("Administrator privileges required to enable Pre-Mix Voice Capture.")
+    src_dll = find_source_dll()
+    if src_dll is None:
+        raise FileNotFoundError("clipmic_apo.dll not found. Reinstall ClipMic or build native/directmic/clipmic_apo.dll.")
+
+    targets = list(endpoint_guids) if endpoint_guids else get_default_render_guids()
+    if not targets:
+        raise RuntimeError("No active playback headset/speaker endpoint found.")
+
+    _enable_privileges("SeBackupPrivilege", "SeRestorePrivilege")
+    t_total = time.perf_counter()
+    up_to_date = _is_install_up_to_date(src_dll)
+    if not up_to_date:
+        _ensure_data_dir_and_ring()
+
+    installed: list[str] = []
+    try:
+        _stop_audiosrv()
+        if not up_to_date:
+            if src_dll.resolve() != INSTALL_DLL.resolve():
+                shutil.copy2(src_dll, INSTALL_DLL)
+            _harden_dll_acls()
+        _register_com()
+        for rguid in targets:
+            _write_render_sfx_slot(rguid, notes=notes)
+            installed.append(rguid)
+    finally:
+        _start_audiosrv()
+        if timings_ms is not None:
+            timings_ms["total_ms"] = (time.perf_counter() - t_total) * 1000.0
+    return installed
+
+
+def _collect_all_affected_render_endpoints() -> list[str]:
+    guids: set[str] = set()
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, RENDER_ENDPOINTS_KEY, 0, winreg.KEY_READ) as ek:
+            i = 0
+            while True:
+                try:
+                    guids.add(winreg.EnumKey(ek, i))
+                    i += 1
+                except OSError:
+                    break
+    except OSError:
+        pass
+    if DATA_DIR.is_dir():
+        for p in DATA_DIR.glob("backup_render_*.json"):
+            g = p.stem.removeprefix("backup_render_")
+            if g:
+                guids.add(g)
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, RENDER_ROOT, 0, winreg.KEY_READ) as root:
+            i = 0
+            while True:
+                try:
+                    guid = winreg.EnumKey(root, i)
+                    i += 1
+                except OSError:
+                    break
+                try:
+                    with winreg.OpenKey(root, rf"{guid}\FxProperties", 0, winreg.KEY_READ) as fx:
+                        for pid in (SFX, COMP_SFX):
+                            existed, _, val = _read_reg_value(fx, FX_FMT % pid)
+                            if existed and _val_contains_clsid(val, CLSID_CLIPMIC_RENDER):
+                                guids.add(guid)
+                                break
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return sorted(guids)
+
+
+def _load_render_backup(guid: str) -> dict:
+    ep_state_path = rf"{RENDER_ENDPOINTS_KEY}\{guid}"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, ep_state_path, 0, winreg.KEY_READ) as ek:
+            raw_json, _ = winreg.QueryValueEx(ek, "BackupJson")
+            data = json.loads(raw_json)
+            if isinstance(data, dict):
+                return data
+    except (OSError, json.JSONDecodeError):
+        pass
+    bak_file = DATA_DIR / f"backup_render_{guid}.json"
+    if bak_file.is_file():
+        try:
+            data = json.loads(bak_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {}
+
+
+def _restore_render_endpoints_locked(targets: list[str]) -> int:
+    """Restore Render FxProperties while Audiosrv is already stopped."""
+    restored = 0
+    for guid in targets:
+        ep_state_path = rf"{RENDER_ENDPOINTS_KEY}\{guid}"
+        backup = _load_render_backup(guid)
+        fx_path = rf"{RENDER_ROOT}\{guid}\FxProperties"
+        try:
+            with _BackupKey(fx_path, create=False) as fx:
+                ours_present = any(
+                    (cur := fx.get(FX_FMT % p)) is not None and _val_contains_clsid(cur[0], CLSID_CLIPMIC_RENDER)
+                    for p in (SFX, COMP_SFX)
+                )
+                if ours_present and backup:
+                    for prop, info in backup.items():
+                        if prop.startswith("__"):
+                            continue
+                        if info.get("existed"):
+                            fx.set(prop, int(info["type"]), info["value"])
+                        else:
+                            fx.delete(prop)
+                    restored += 1
+                elif ours_present:
+                    for p in (SFX, COMP_SFX):
+                        prop = FX_FMT % p
+                        cur = fx.get(prop)
+                        if cur is not None and _val_contains_clsid(cur[0], CLSID_CLIPMIC_RENDER):
+                            cleaned = _strip_clsid(cur[0], CLSID_CLIPMIC_RENDER)
+                            if cleaned is None:
+                                fx.delete(prop)
+                            else:
+                                fx.set(prop, cur[1], cleaned)
+                    restored += 1
+            if backup.get("__fx_created__", {}).get("value"):
+                _delete_key_if_empty(fx_path)
+        except OSError:
+            pass
+        _delete_tree(winreg.HKEY_LOCAL_MACHINE, ep_state_path)
+        bak_file = DATA_DIR / f"backup_render_{guid}.json"
+        if bak_file.is_file():
+            try:
+                bak_file.unlink()
+            except OSError:
+                pass
+    return restored
+
+
+def uninstall_render_apo(
+    endpoint_guid: Optional[str] = None,
+    *,
+    restore_all: bool = False,
+    timings_ms: Optional[dict[str, float]] = None,
+) -> int:
+    if not is_admin():
+        raise PermissionError("Administrator privileges required to restore headset settings.")
+    _enable_privileges("SeBackupPrivilege", "SeRestorePrivilege")
+    t_total = time.perf_counter()
+    all_render = _collect_all_affected_render_endpoints()
+    targets = all_render if (restore_all or not endpoint_guid) else [endpoint_guid]
+    restored = 0
+    try:
+        _stop_audiosrv()
+        restored = _restore_render_endpoints_locked(targets)
+        remaining_render = [g for g in all_render if g not in targets]
+        if restore_all or not endpoint_guid or not remaining_render:
+            _delete_tree(winreg.HKEY_LOCAL_MACHINE, RENDER_CLSID_KEY)
+            _delete_tree(winreg.HKEY_LOCAL_MACHINE, RENDER_APO_REG_KEY)
+            _delete_tree(winreg.HKEY_LOCAL_MACHINE, RENDER_ENDPOINTS_KEY)
+    finally:
+        _start_audiosrv()
+        if timings_ms is not None:
+            timings_ms["total_ms"] = (time.perf_counter() - t_total) * 1000.0
+    return restored
 
 
 def _delete_tree(root, subkey: str) -> None:
@@ -968,8 +1445,13 @@ def uninstall_apo(
 
         remaining = [g for g in all_affected if g not in targets]
         if restore_all or not endpoint_guid or not remaining:
+            all_render = _collect_all_affected_render_endpoints()
+            if all_render:
+                restored_count += _restore_render_endpoints_locked(all_render)
             _delete_tree(winreg.HKEY_LOCAL_MACHINE, CLSID_KEY)
             _delete_tree(winreg.HKEY_LOCAL_MACHINE, APO_REG_KEY)
+            _delete_tree(winreg.HKEY_LOCAL_MACHINE, RENDER_CLSID_KEY)
+            _delete_tree(winreg.HKEY_LOCAL_MACHINE, RENDER_APO_REG_KEY)
             _delete_tree(winreg.HKEY_LOCAL_MACHINE, STATE_ROOT)
             if INSTALL_DLL.exists():
                 try:
@@ -1006,13 +1488,15 @@ def launch_elevated(action: str, endpoint_guid: Optional[str] = None) -> tuple[O
         "install": "--apo-install",
         "uninstall": "--apo-uninstall",
         "restore-all": "--apo-restore-all",
+        "install-render": "--apo-install-render",
+        "uninstall-render": "--apo-uninstall-render",
     }
     flag = flag_map.get(action.lower())
     if not flag:
         raise ValueError(f"Unsupported APO action: {action}")
 
     cli_args: list[str] = [flag]
-    if endpoint_guid and action.lower() in ("install", "uninstall"):
+    if endpoint_guid and action.lower() in ("install", "uninstall", "install-render", "uninstall-render"):
         cli_args.append(endpoint_guid)
     cli_args.extend(["--apo-log", str(log_path)])
 
@@ -1076,7 +1560,14 @@ def run_cli_action(action: str, endpoint_guid: Optional[str] = None, log_file: O
             msg = "OK: Restored microphone settings and removed ClipMic APO"
         elif cmd == "restore-all":
             count = restore_all_mics(timings_ms=timings_ms)
-            msg = f"OK: Restored all microphones ({count} endpoint(s)) and removed ClipMic APO"
+            msg = f"OK: Restored all microphones & headsets ({count} endpoint(s)) and removed ClipMic APO"
+        elif cmd == "install-render":
+            guids = [endpoint_guid] if endpoint_guid else None
+            done = install_render_apo(guids, timings_ms=timings_ms, notes=notes)
+            msg = f"OK: Enabled Pre-Mix Voice Capture on {len(done)} headset endpoint(s)"
+        elif cmd == "uninstall-render":
+            count = uninstall_render_apo(endpoint_guid, restore_all=(not endpoint_guid), timings_ms=timings_ms)
+            msg = f"OK: Restored headset settings ({count} endpoint(s))"
         else:
             raise ValueError(f"Unknown APO command: {cmd}")
         timing_line = _format_timings(timings_ms)

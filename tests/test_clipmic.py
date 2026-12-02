@@ -1325,6 +1325,65 @@ class TestCleanGameVoiceSubtraction(unittest.TestCase):
         for exe in ("NVIDIA Overlay.exe", "nvcontainer.exe", "NVIDIA Broadcast.exe", "ClipMic.exe"):
             self.assertEqual(detect_channel_kind(exe, check_modules=False), "app")
 
+    def test_isolate_premix_game_voice_zero_discord_even_during_simultaneous_screaming(self):
+        from audio_buffer import CAPTURE_SAMPLE_RATE, isolate_premix_game_voice
+
+        rng = np.random.default_rng(77)
+        sr = CAPTURE_SAMPLE_RATE
+        n = sr * 2
+        t = np.arange(n, dtype=np.float32) / float(sr)
+
+        # CoD SFX (per-app)
+        cod_sfx = np.column_stack((0.18 * np.sin(2.0 * np.pi * 180.0 * t), 0.18 * np.sin(2.0 * np.pi * 210.0 * t))).astype(
+            np.float32
+        )
+        # CoD enemy voice (isolated pre-mix COMMUNICATIONS slot, mode=1)
+        cod_voice = np.column_stack((0.20 * np.sin(2.0 * np.pi * 520.0 * t), 0.20 * np.sin(2.0 * np.pi * 520.0 * t))).astype(
+            np.float32
+        )
+        # Loud screaming Discord (occurring at the EXACT same milliseconds as cod_voice!)
+        discord_app = (rng.standard_normal((n, 2)).astype(np.float32) * 0.45)
+        discord_slot = np.zeros_like(discord_app)
+        discord_slot[240:] = discord_app[: n - 240]
+
+        premix_slots = [
+            (0, cod_sfx),      # Slot 0: CoD SFX (DEFAULT)
+            (1, cod_voice),    # Slot 1: CoD Voice (COMMUNICATIONS)
+            (0, discord_slot), # Slot 2: Screaming Discord (DEFAULT)
+        ]
+
+        # Case 1: CoD with hidden voice slot -> exact CoD SFX + CoD Voice, LITERALLY 0.0 Discord!
+        clean, has_vc = isolate_premix_game_voice(premix_slots, [cod_sfx], [discord_app], sr)
+        self.assertTrue(has_vc)
+        self.assertIsNotNone(clean)
+        expected = cod_sfx + cod_voice
+        np.testing.assert_allclose(clean, expected, atol=1e-5)
+
+        # Case 2: Fortnite / CS2 (no hidden voice slot, only game SFX + Discord) -> returns (None, False)
+        clean_none, has_vc_none = isolate_premix_game_voice([(0, cod_sfx), (0, discord_slot)], [cod_sfx], [discord_app], sr)
+        self.assertFalse(has_vc_none)
+        self.assertIsNone(clean_none)
+
+    def test_procloop_dll_exposes_native_device_mic_and_rendertap(self):
+        from audio_buffer import _ProcLoopLib
+        from native.directmic import apo_setup
+        import main as clipmic_main
+
+        lib = _ProcLoopLib()
+        self.assertTrue(lib.has_native_device())
+        self.assertTrue(lib.has_native_mic())
+        self.assertTrue(lib.has_rendertap())
+
+        rst = apo_setup.get_render_status()
+        self.assertIn("active", rst)
+        self.assertIn("target_guids", rst)
+        self.assertIn("enhancements_disabled", rst)
+
+        parsed = clipmic_main._parse_apo_cli(["--apo-install-render", "--apo-log", "test.log"])
+        self.assertEqual(parsed, ("install-render", None, Path("test.log")))
+        parsed_u = clipmic_main._parse_apo_cli(["--apo-uninstall-render", "{abc}"])
+        self.assertEqual(parsed_u, ("uninstall-render", "{abc}", None))
+
     def test_clean_game_voice_config_persistence(self):
         with tempfile.TemporaryDirectory() as td:
             cfg_path = Path(td) / "config.json"

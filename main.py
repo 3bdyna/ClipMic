@@ -39,6 +39,16 @@ def _parse_apo_cli(argv: list[str]) -> Optional[tuple[str, Optional[str], Option
                 i += 1
         elif arg == "--apo-restore-all":
             action = "restore-all"
+        elif arg == "--apo-install-render":
+            action = "install-render"
+            if i + 1 < len(argv) and not argv[i + 1].startswith("--"):
+                guid = argv[i + 1]
+                i += 1
+        elif arg == "--apo-uninstall-render":
+            action = "uninstall-render"
+            if i + 1 < len(argv) and not argv[i + 1].startswith("--"):
+                guid = argv[i + 1]
+                i += 1
         elif arg == "--apo-log" and i + 1 < len(argv):
             log_file = Path(argv[i + 1])
             i += 1

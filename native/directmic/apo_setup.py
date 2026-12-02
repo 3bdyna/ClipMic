@@ -89,7 +89,7 @@ HEADER_FMT = "<IIIIQQIIffIIII"
 
 RENDER_RING_MAGIC = 0x434D524E  # "CMRN"
 RENDER_RING_VERSION = 1
-RENDER_SLOTS = 8
+RENDER_SLOTS = 16
 RENDER_SLOT_FRAMES = 65536
 RENDER_SLOT_BYTES = RENDER_SLOT_FRAMES * 2 * 2
 RENDER_HEADER_BYTES = 4096
@@ -1033,6 +1033,9 @@ def install_apo(
     elif timings_ms is not None:
         timings_ms["ensure_dir_ring_ms"] = 0.0
 
+    # Query default render endpoints BEFORE stopping Audiosrv (COM needs Audiosrv running)
+    default_render_guids = get_default_render_guids()
+
     # Stop Audiosrv BEFORE copying DLL (if needed) and editing FxProperties
     slot_used = "EFX"
     try:
@@ -1064,7 +1067,7 @@ def install_apo(
         t0 = time.perf_counter()
         slot_used = _write_slot(endpoint_guid, EFX, notes=notes)
         # Also automatically install Pre-Mix Render SFX on active headset endpoint(s) in the same UAC pass
-        for rguid in get_default_render_guids():
+        for rguid in default_render_guids:
             try:
                 rslot = _write_render_sfx_slot(rguid, notes=notes)
                 if notes is not None:

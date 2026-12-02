@@ -5677,7 +5677,7 @@ class MainWindow(QMainWindow):
         self._apo_btn.setDisabled(False)
         if hasattr(self._ring, "restart_mic"):
             self._ring.restart_mic()
-        self._refresh_devices()
+        self._start_device_scan()
         self._refresh_status()
         if log_text.startswith("ERROR:") or (exit_code != 0 and log_text):
             QMessageBox.warning(self, t("main.err_apo_setup_title"), log_text.splitlines()[0])

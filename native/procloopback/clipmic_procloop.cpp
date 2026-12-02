@@ -736,7 +736,7 @@ static constexpr uint32_t kRenderRingMagic = 0x434d524e;  // "CMRN"
 static constexpr uint32_t kRenderRingVersion = 1;
 static constexpr uint32_t kRenderHeaderBytes = 4096;
 static constexpr uint32_t kRenderSlotOffset = 256;
-static constexpr uint32_t kRenderSlots = 8;
+static constexpr uint32_t kRenderSlots = 16;
 static constexpr uint32_t kRenderSlotFrames = 65536;
 static constexpr uint32_t kRenderSlotBytes = kRenderSlotFrames * 2 * sizeof(int16_t);
 
@@ -960,6 +960,11 @@ static DWORD WINAPI RenderTapThreadProc(LPVOID param) {
             uint32_t rate = sm.rate;
             if (rate < 8000 || rate > 384000) rate = kSampleRate;
 
+            // Lazy-allocate RAM ONLY once this stream actually emits non-silent audio
+            if (sm.last_signal_qpc <= 0 && !lb.active) {
+                continue;
+            }
+
             if (!lb.active || lb.generation != gen || lb.ring.empty()) {
                 lb.ring.assign(static_cast<size_t>(want_cap) * kChannels, 0);
                 lb.capacity_frames = want_cap;
@@ -968,7 +973,9 @@ static DWORD WINAPI RenderTapThreadProc(LPVOID param) {
                 lb.generation = gen;
                 lb.mode = sm.mode;
                 lb.src_rate = rate;
-                lb.shared_read_pos = sm.write_pos;
+                uint64_t wp0 = sm.write_pos;
+                uint64_t back0 = (wp0 > 4096) ? 4096 : wp0;
+                lb.shared_read_pos = wp0 - back0;
                 lb.last_write_qpc = now_qpc;
                 lb.last_signal_qpc = sm.last_signal_qpc;
                 lb.active = true;

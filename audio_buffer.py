@@ -3787,7 +3787,7 @@ class MultiChannelCapture:
         premix_slot_keys: dict[str, int] = {}
         if self._use_procloop and self.clean_game_voice and self._rendertap_handle:
             mask = self._lib.rendertap_active_mask(self._rendertap_handle)
-            for s_idx in range(8):
+            for s_idx in range(16):
                 if not (mask & (1 << s_idx)):
                     continue
                 s_audio, s_mode, s_sr, s_qpc, s_freq, s_ms = self._lib.rendertap_snapshot_slot(

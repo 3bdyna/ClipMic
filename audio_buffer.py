@@ -146,6 +146,29 @@ def get_default_render_device_id() -> Optional[str]:
                 pass
 
 
+def get_default_capture_device_id() -> Optional[str]:
+    """Return the Windows Core Audio endpoint ID of the default capture (microphone) device."""
+    coinit = False
+    try:
+        try:
+            comtypes.CoInitialize()
+            coinit = True
+        except OSError:
+            pass
+        enum = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, IMMDeviceEnumerator, comtypes.CLSCTX_ALL)
+        dev = enum.GetDefaultAudioEndpoint(1, 0)  # eCapture, eConsole
+        ep_id = dev.GetId()
+        return str(ep_id) if ep_id else None
+    except Exception:
+        return None
+    finally:
+        if coinit:
+            try:
+                comtypes.CoUninitialize()
+            except Exception:
+                pass
+
+
 _FRIENDLY_APP_NAMES: dict[str, str] = {
     "discord": "Discord",
     "discordptb": "Discord",
@@ -946,6 +969,7 @@ class LoopbackRingBuffer:
         self._write_pos: int = 0
         self._filled: int = 0
         self._last_callback_ts: float = 0.0
+        self._last_callback_qpc: int = 0
         self._last_signal_ts: float = 0.0
 
     def set_status_callback(self, cb: Optional[Callable[[str, str], None]]) -> None:
@@ -1091,6 +1115,7 @@ class LoopbackRingBuffer:
                 self._write_pos = 0
                 self._filled = 0
                 self._last_callback_ts = time.monotonic()
+                self._last_callback_qpc = _query_qpc()
 
             self._stream = stream
             self._active_render_id = get_default_render_device_id() if self.target_device is None else None
@@ -1259,6 +1284,7 @@ class LoopbackRingBuffer:
                 self._write_pos = end % cap
                 self._filled = min(cap, self._filled + n)
             self._last_callback_ts = time.monotonic()
+            self._last_callback_qpc = _query_qpc()
 
         return (None, pa_continue)
 
@@ -1293,15 +1319,22 @@ class LoopbackRingBuffer:
 
     def snapshot(self) -> tuple[np.ndarray, int]:
         """Return a chronological copy of the buffered audio (int16 frames, sample_rate)."""
+        data, sr, _qpc, _freq = self.snapshot_with_qpc()
+        return data, sr
+
+    def snapshot_with_qpc(self) -> tuple[np.ndarray, int, int, int]:
+        """Return a chronological copy of buffered audio plus end QPC timestamp and frequency."""
+        freq = _query_qpc_freq()
         with self._lock:
             if self._filled == 0:
-                return np.zeros((0, self.channels), dtype=np.int16), self.sample_rate
+                return np.zeros((0, self.channels), dtype=np.int16), self.sample_rate, _query_qpc(), freq
             if self._filled < self._capacity:
                 data = self._buf[:self._filled].copy()
             else:
                 pos = self._write_pos
                 data = np.concatenate((self._buf[pos:], self._buf[:pos]), axis=0)
-            return data, self.sample_rate
+            end_qpc = self._last_callback_qpc or _query_qpc()
+            return data, self.sample_rate, end_qpc, freq
 
     def buffered_seconds(self) -> float:
         with self._lock:
@@ -1636,8 +1669,12 @@ class MicRingBuffer:
         self.channels = CAPTURE_CHANNELS
         self._capacity = max(CAPTURE_SAMPLE_RATE, int(round(self.duration_s * CAPTURE_SAMPLE_RATE)))
         self._lock = threading.Lock()
+        self._ctrl_lock = threading.Lock()
         self._stream: Optional[sd.InputStream] = None
         self._running = False
+        self._stop_event = threading.Event()
+        self._watchdog_thread: Optional[threading.Thread] = None
+        self._active_capture_id: Optional[str] = None
         self._buf: Optional[np.ndarray] = None
         self._f32_scratch: np.ndarray = np.empty((2048, CAPTURE_CHANNELS), dtype=np.float32)
         self._i16_scratch: np.ndarray = np.empty((2048, CAPTURE_CHANNELS), dtype=np.int16)
@@ -1685,14 +1722,31 @@ class MicRingBuffer:
             sr = CAPTURE_SAMPLE_RATE
         return chosen_idx, max_ch, sr
 
-    def start(self, device_name: Optional[str] = None) -> bool:
-        self.stop()
+    def _close_stream_only(self) -> None:
+        self._running = False
+        stream = self._stream
+        self._stream = None
+        if stream is not None:
+            try:
+                stream.abort()
+            except Exception:
+                pass
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    def _open_stream(self, device_name: Optional[str]) -> bool:
+        self._close_stream_only()
         self.device_name = device_name
         self.last_error = ""
         try:
             dev_idx, in_ch, in_sr = self._resolve_input_device(device_name)
             with self._lock:
-                self._buf = np.zeros((self._capacity, CAPTURE_CHANNELS), dtype=np.int16)
+                if self._buf is None or self._buf.shape != (self._capacity, CAPTURE_CHANNELS):
+                    self._buf = np.zeros((self._capacity, CAPTURE_CHANNELS), dtype=np.int16)
+                else:
+                    self._buf.fill(0)
                 self._write_pos = 0
                 self._filled = 0
                 self._src_rate = in_sr
@@ -1709,14 +1763,84 @@ class MicRingBuffer:
             )
             stream.start()
             self._stream = stream
+            self._active_capture_id = get_default_capture_device_id() if device_name is None else None
             self._running = True
             _log.info("Mic %.0fs buffer started (dev=%s, %d Hz, %dch)", self.duration_s, device_name or "Default", in_sr, in_ch)
             return True
         except Exception as exc:
             self.last_error = str(exc)
             _log.warning("Mic %.0fs buffer unavailable (%s): %s", self.duration_s, device_name or "Default", exc)
-            self.stop()
+            self._close_stream_only()
             return False
+
+    def _ensure_watchdog(self) -> None:
+        if self._watchdog_thread and self._watchdog_thread.is_alive():
+            return
+        self._stop_event.clear()
+        t = threading.Thread(target=self._watchdog_loop, name="ClipMic-MicWatchdog", daemon=True)
+        self._watchdog_thread = t
+        t.start()
+
+    def _needs_reconnect(self, last_wall: float, last_mono: float) -> tuple[bool, str]:
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        drift = abs((now_wall - last_wall) - (now_mono - last_mono))
+        if drift > 4.0:
+            return True, "system wake from sleep"
+
+        if not self._running or self._stream is None:
+            return True, "mic stream inactive"
+
+        try:
+            if not self._stream.active:
+                return True, "mic device disconnected or Audiosrv restarted"
+        except Exception:
+            return True, "mic stream handle error"
+
+        if self.device_name is None:
+            cur_id = get_default_capture_device_id()
+            if cur_id and self._active_capture_id and cur_id != self._active_capture_id:
+                return True, "default microphone changed"
+
+        return False, ""
+
+    def _watchdog_loop(self) -> None:
+        backoff = 1.0
+        last_wall = time.time()
+        last_mono = time.monotonic()
+        while not self._stop_event.is_set():
+            wait_s = 2.0 if self._running else backoff
+            if self._stop_event.wait(wait_s):
+                break
+
+            with self._ctrl_lock:
+                if self._stop_event.is_set():
+                    break
+                need, reason = self._needs_reconnect(last_wall, last_mono)
+                last_wall = time.time()
+                last_mono = time.monotonic()
+                if not need:
+                    backoff = 1.0
+                    continue
+
+                _log.info("Mic buffer reconnect triggered (%s)", reason)
+                if self._open_stream(self.device_name):
+                    backoff = 1.0
+                else:
+                    backoff = min(10.0, backoff * 2.0)
+
+    def start(self, device_name: Optional[str] = None, *, auto_reconnect: bool = True) -> bool:
+        self._stop_event.set()
+        wd = self._watchdog_thread
+        if wd is not None and wd is not threading.current_thread() and wd.is_alive():
+            wd.join(timeout=0.4)
+        self._watchdog_thread = None
+        with self._ctrl_lock:
+            self._stop_event.clear()
+            ok = self._open_stream(device_name)
+            if auto_reconnect:
+                self._ensure_watchdog()
+            return ok
 
     def set_duration(self, duration_s: float) -> None:
         """Resize the microphone ring buffer in place without dropping the active stream."""
@@ -1746,22 +1870,17 @@ class MicRingBuffer:
             self._write_pos = keep if keep < new_cap else 0
 
     def stop(self) -> None:
-        self._running = False
-        stream = self._stream
-        self._stream = None
-        if stream is not None:
-            try:
-                stream.abort()
-            except Exception:
-                pass
-            try:
-                stream.close()
-            except Exception:
-                pass
-        with self._lock:
-            self._buf = None
-            self._write_pos = 0
-            self._filled = 0
+        self._stop_event.set()
+        wd = self._watchdog_thread
+        if wd is not None and wd is not threading.current_thread() and wd.is_alive():
+            wd.join(timeout=0.4)
+        self._watchdog_thread = None
+        with self._ctrl_lock:
+            self._close_stream_only()
+            with self._lock:
+                self._buf = None
+                self._write_pos = 0
+                self._filled = 0
 
     def _on_audio(self, indata, frames: int, _time_info, _status) -> None:
         if not self._running or frames <= 0:
@@ -1903,6 +2022,124 @@ def is_channel_audible(
     else:
         audible = (peak_db > -55.0) and (rms_db > -60.0)
     return audible, peak_db, rms_db
+
+
+def subtract_reference_tracks(
+    system_audio: np.ndarray,
+    ref_tracks: list[np.ndarray],
+    sample_rate: int = CAPTURE_SAMPLE_RATE,
+    *,
+    max_lag_ms: float = 250.0,
+    filter_taps: int = 33,
+    min_corr: float = 0.08,
+) -> np.ndarray:
+    """Subtract known per-app reference tracks (e.g., Discord, Chrome) from a system loopback mix.
+
+    Uses bounded FFT cross-correlation to align each reference track to the headset mix and a
+    short regularized least-squares FIR filter per stereo channel to cancel both exact gain and
+    fractional-sample delay / mild linear endpoint phase shifts. Pure NumPy, strictly non-amplifying.
+    """
+    arr = np.asarray(system_audio, dtype=np.float32)
+    if arr.size == 0:
+        return np.zeros((0, CAPTURE_CHANNELS), dtype=np.float32)
+    if arr.ndim == 1:
+        out = np.column_stack((arr, arr)).astype(np.float32, copy=True)
+    elif arr.shape[1] == 1:
+        out = np.repeat(arr, 2, axis=1).astype(np.float32, copy=True)
+    else:
+        out = arr[:, :2].astype(np.float32, copy=True)
+
+    n = len(out)
+    if n < 64 or not ref_tracks:
+        return np.clip(out, -1.0, 1.0)
+
+    taps = max(3, int(filter_taps) | 1)
+    if taps >= n // 2:
+        taps = max(3, (n // 4) | 1)
+    half = taps // 2
+    max_lag = min(n // 2, max(1, int(round(sample_rate * max_lag_ms / 1000.0))))
+    nfft = 1 << (2 * n - 1).bit_length()
+    idx_grid = np.abs(np.arange(taps)[:, None] - np.arange(taps)[None, :])
+    diag_idx = np.diag_indices(taps)
+    cc_offsets = (np.arange(taps) - half) % nfft
+
+    for raw_ref in ref_tracks:
+        r_arr = np.asarray(raw_ref, dtype=np.float32)
+        if r_arr.size == 0:
+            continue
+        if r_arr.ndim == 1:
+            r_arr = np.column_stack((r_arr, r_arr))
+        elif r_arr.shape[1] == 1:
+            r_arr = np.repeat(r_arr, 2, axis=1)
+        elif r_arr.shape[1] > 2:
+            r_arr = r_arr[:, :2]
+
+        if len(r_arr) < n:
+            r = np.zeros((n, CAPTURE_CHANNELS), dtype=np.float32)
+            r[n - len(r_arr):] = r_arr
+        elif len(r_arr) > n:
+            r = r_arr[-n:]
+        else:
+            r = r_arr
+
+        y_m = out.mean(axis=1)
+        r_m = r.mean(axis=1)
+        r_energy = float(np.dot(r_m, r_m))
+        y_energy = float(np.dot(y_m, y_m))
+        if r_energy < 1e-6 * n or y_energy < 1e-8 * n:
+            continue
+
+        Y_m = np.fft.rfft(y_m, n=nfft)
+        R_m = np.fft.rfft(r_m, n=nfft)
+        xcorr = np.fft.irfft(Y_m * np.conj(R_m), n=nfft)
+        win = np.concatenate((xcorr[nfft - max_lag : nfft], xcorr[: max_lag + 1]))
+        peak_idx = int(np.argmax(np.abs(win)))
+        peak_val = float(abs(win[peak_idx]))
+        corr = peak_val / (float(np.sqrt(y_energy * r_energy)) + 1e-12)
+        if corr < min_corr:
+            continue
+
+        lag = peak_idx - max_lag
+
+        for c in range(CAPTURE_CHANNELS):
+            rc = r[:, c]
+            if lag > 0:
+                r_aligned = np.zeros(n, dtype=np.float32)
+                r_aligned[lag:] = rc[: n - lag]
+            elif lag < 0:
+                shift = -lag
+                r_aligned = np.zeros(n, dtype=np.float32)
+                r_aligned[: n - shift] = rc[shift:]
+            else:
+                r_aligned = rc
+
+            e_rc = float(np.dot(r_aligned, r_aligned))
+            yc = out[:, c]
+            e_yc = float(np.dot(yc, yc))
+            if e_rc < 1e-7 * n or e_yc < 1e-9 * n:
+                continue
+
+            R_c = np.fft.rfft(r_aligned, n=nfft)
+            Y_c = np.fft.rfft(yc, n=nfft)
+            ac = np.fft.irfft(R_c * np.conj(R_c), n=nfft)[:taps]
+            cc_full = np.fft.irfft(Y_c * np.conj(R_c), n=nfft)
+            p_vec = cc_full[cc_offsets]
+
+            A = ac[idx_grid].astype(np.float64, copy=True)
+            reg = max(1e-6, 1e-4 * float(ac[0]))
+            A[diag_idx] += reg
+            try:
+                h = np.linalg.solve(A, p_vec.astype(np.float64)).astype(np.float32)
+            except np.linalg.LinAlgError:
+                continue
+
+            y_hat = np.convolve(r_aligned, h, mode="same").astype(np.float32)
+            resid = yc - y_hat
+            if float(np.dot(resid, resid)) < e_yc:
+                out[:, c] = resid
+
+    np.clip(out, -1.0, 1.0, out=out)
+    return out
 
 
 def mix_float_tracks(tracks: list[np.ndarray]) -> np.ndarray:
@@ -2178,9 +2415,12 @@ def update_snapshot_selected_keys(src_dir: Path, selected_keys: list[str]) -> bo
 
 
 def choose_default_channels(channels: list[ChannelClip]) -> list[str]:
-    """Pre-check detected Game channel(s); otherwise pick the single best non-mic app (or Mic if alone)."""
+    """Pre-check Clean Game+Voice if available, else detected Game channel(s), else best non-mic app."""
     if not channels:
         return []
+    game_voice = [c.key for c in channels if c.kind == "game_voice"]
+    if game_voice:
+        return [game_voice[0]]
     games = [c.key for c in channels if c.kind == "game"]
     if games:
         return games
@@ -2197,9 +2437,12 @@ def choose_default_channels(channels: list[ChannelClip]) -> list[str]:
 
 
 def choose_fast_clip_channels(channels: list[ChannelClip]) -> list[str]:
-    """Pick the single best channel for Fast Clip: active game > active app > system > default."""
+    """Pick the single best channel for Fast Clip: clean game+voice > active game > active app > system > default."""
     if not channels:
         return []
+    game_voice = [c for c in channels if c.kind == "game_voice"]
+    if game_voice:
+        return [game_voice[0].key]
     games = [c for c in channels if c.kind == "game"]
     if games:
         best = min(
@@ -2330,11 +2573,13 @@ class MultiChannelCapture:
         self._running = False
         self._use_procloop = False
         self._fallback_active = False
+        self._attach_failed = False
 
         self.state: str = "stopped"
         self.last_error: str = ""
         self.active_apps: list[str] = []
         self.include_discord: bool = True
+        self.clean_game_voice: bool = True
         self.capture_mic_buffer: bool = True
         self._mic_device: Optional[str] = None
         self._fallback_device: Optional[str] = None
@@ -2381,6 +2626,26 @@ class MultiChannelCapture:
     def set_include_discord(self, enabled: bool) -> None:
         self.include_discord = bool(enabled)
         self._fallback_ring.set_include_discord(self.include_discord)
+
+    def set_clean_game_voice(self, enabled: bool) -> None:
+        """Toggle parallel headset loopback + digital subtraction for in-game voice chat."""
+        self.clean_game_voice = bool(enabled)
+        if not self._running or not self._use_procloop:
+            return
+        if self.clean_game_voice:
+            threading.Thread(
+                target=self._ensure_fallback_started,
+                name="ClipMic-FallbackStart",
+                daemon=True,
+            ).start()
+        elif self._fallback_active and not self._attach_failed:
+            self._fallback_ring.stop()
+            self._fallback_active = False
+
+    def restart_mic(self) -> None:
+        """Immediately restart the microphone ring buffer (e.g., after Audiosrv restart)."""
+        if self._running and self.capture_mic_buffer:
+            self._restart_mic_async(self._mic_device)
 
     def set_duration(self, duration_s: float) -> None:
         """Resize all active per-app, microphone, and fallback ring buffers on the fly."""
@@ -2434,10 +2699,13 @@ class MultiChannelCapture:
         mic_device: Optional[str] = None,
         capture_mic: bool = True,
         auto_reconnect: bool = True,
+        clean_game_voice: bool = True,
     ) -> None:
         self._fallback_device = target_device or None
         self._mic_device = mic_device or None
         self.capture_mic_buffer = bool(capture_mic)
+        self.clean_game_voice = bool(clean_game_voice)
+        self._attach_failed = False
         self._stop_event.clear()
 
         self._use_procloop = self._lib.is_supported()
@@ -2451,7 +2719,16 @@ class MultiChannelCapture:
             t = threading.Thread(target=self._scanner_loop, name="ClipMic-AppScanner", daemon=True)
             self._scan_thread = t
             t.start()
-            _log.info("MultiChannelCapture started in Per-App Process Loopback mode.")
+            if self.clean_game_voice:
+                threading.Thread(
+                    target=self._ensure_fallback_started,
+                    name="ClipMic-FallbackStart",
+                    daemon=True,
+                ).start()
+            _log.info(
+                "MultiChannelCapture started in Per-App Process Loopback mode (clean_game_voice=%s).",
+                self.clean_game_voice,
+            )
         else:
             _log.warning(
                 "Process Loopback unavailable (hr=0x%08X); falling back to All System Audio loopback.",
@@ -2624,6 +2901,7 @@ class MultiChannelCapture:
             self._lib.destroy(h)
 
         if attach_failed:
+            self._attach_failed = True
             self._ensure_fallback_started()
 
     def refresh_active_sessions(self) -> list[str]:
@@ -2698,9 +2976,9 @@ class MultiChannelCapture:
                 if audio.size > 0:
                     raw_items.append((key, name, kind, audio, sr, end_qpc, qpc_freq, ms_sig))
 
-        # 2. Fallback All System Audio channel (if procloop unavailable or needed as fallback with no app audio)
-        if self._fallback_active and (not self._use_procloop or not raw_items):
-            fb_i16, fb_sr = self._fallback_ring.snapshot()
+        # 2. Device-level WASAPI loopback (used for fallback OR clean Game+Voice subtraction)
+        if self._fallback_active and (not self._use_procloop or not raw_items or self.clean_game_voice):
+            fb_i16, fb_sr, fb_qpc, fb_freq = self._fallback_ring.snapshot_with_qpc()
             if fb_i16.size > 0:
                 fb_f32 = fb_i16.astype(np.float32)
                 fb_f32 *= np.float32(1.0 / 32768.0)
@@ -2715,8 +2993,8 @@ class MultiChannelCapture:
                         "system",
                         fb_f32,
                         int(fb_sr),
-                        _query_qpc(),
-                        _query_qpc_freq(),
+                        fb_qpc,
+                        fb_freq,
                         0 if self._fallback_ring.is_receiving_audio() else 5000,
                     )
                 )
@@ -2759,9 +3037,42 @@ class MultiChannelCapture:
                 )
             )
 
-        # Sort neatly: Game first, then Apps (by loudness), then System, then Mic last
-        order = {"game": 0, "app": 1, "system": 2, "mic": 3}
-        audible_channels.sort(key=lambda c: (order.get(c.kind, 2), -c.rms_db, c.name.lower()))
+        # 5. Synthesize clean "<Game> + Voice" channel by subtracting non-game apps from headset loopback
+        if self._use_procloop:
+            sys_ch = next((c for c in audible_channels if c.key == "__system__"), None)
+            game_chs = [c for c in audible_channels if c.kind == "game"]
+            app_chs = [c for c in audible_channels if c.kind == "app"]
+            non_sys = [c for c in audible_channels if c.key != "__system__"]
+
+            if self.clean_game_voice and sys_ch is not None and game_chs:
+                ref_tracks = [c.audio for c in app_chs]
+                clean_audio = subtract_reference_tracks(sys_ch.audio, ref_tracks, CAPTURE_SAMPLE_RATE)
+                c_ok, c_peak, c_rms = is_channel_audible(clean_audio, "game", CAPTURE_SAMPLE_RATE)
+                if c_ok:
+                    primary_game = max(game_chs, key=lambda c: (0 if 0 <= c.ms_since_signal <= 5000 else -1, c.rms_db))
+                    if sys_ch.ms_since_signal >= 0 and primary_game.ms_since_signal >= 0:
+                        c_ms = min(sys_ch.ms_since_signal, primary_game.ms_since_signal)
+                    else:
+                        c_ms = max(sys_ch.ms_since_signal, primary_game.ms_since_signal)
+                    audible_channels.append(
+                        ChannelClip(
+                            key="__game_clean__",
+                            name=f"{primary_game.name} + Voice",
+                            kind="game_voice",
+                            audio=clean_audio,
+                            sample_rate=CAPTURE_SAMPLE_RATE,
+                            peak_db=c_peak,
+                            rms_db=c_rms,
+                            ms_since_signal=c_ms,
+                            mini_peaks=_compute_mini_peaks(clean_audio, bins=120),
+                        )
+                    )
+            if sys_ch is not None and non_sys:
+                audible_channels = [c for c in audible_channels if c.key != "__system__"]
+
+        # Sort neatly: Clean Game+Voice first, then Game, then Apps (by loudness), then System, then Mic last
+        order = {"game_voice": 0, "game": 1, "app": 2, "system": 3, "mic": 4}
+        audible_channels.sort(key=lambda c: (order.get(c.kind, 3), -c.rms_db, c.name.lower()))
         return CaptureSnapshot(CAPTURE_SAMPLE_RATE, audible_channels)
 
     def snapshot(self) -> tuple[np.ndarray, int]:

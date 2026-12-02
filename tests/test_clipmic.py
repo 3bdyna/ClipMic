@@ -1166,5 +1166,115 @@ class TestBackgroundAudioMute(unittest.TestCase):
             c2.deleteLater()
 
 
+class TestCleanGameVoiceSubtraction(unittest.TestCase):
+    """Tests for zero-VB-Cable digital subtraction, channel selection, and config persistence."""
+
+    def test_subtract_reference_cancels_delayed_and_scaled_discord(self):
+        from audio_buffer import CAPTURE_SAMPLE_RATE, subtract_reference_tracks
+
+        rng = np.random.default_rng(42)
+        sr = CAPTURE_SAMPLE_RATE
+        n = sr * 2  # 2 seconds at 48 kHz
+        t = np.arange(n, dtype=np.float32) / float(sr)
+
+        # Simulated CoD game + enemy voice (distinct frequencies + bursty modulation)
+        game_voice = np.column_stack(
+            (
+                0.22 * np.sin(2.0 * np.pi * 330.0 * t) * (0.5 + 0.5 * np.sin(2.0 * np.pi * 3.0 * t)),
+                0.18 * np.sin(2.0 * np.pi * 440.0 * t) * (0.5 + 0.5 * np.cos(2.0 * np.pi * 2.5 * t)),
+            )
+        ).astype(np.float32)
+
+        # Simulated Discord chatter (broadband noise burst)
+        discord = (rng.standard_normal((n, 2)).astype(np.float32) * 0.25)
+
+        # Headset mix = game_voice + 0.72 * discord delayed by 613 samples (~12.8 ms)
+        lag = 613
+        discord_delayed = np.zeros_like(discord)
+        discord_delayed[lag:] = 0.72 * discord[: n - lag]
+        system_mix = game_voice + discord_delayed
+
+        cleaned = subtract_reference_tracks(system_mix, [discord], sr)
+
+        # Measure residual error vs true game_voice (excluding edge lag window)
+        sl = slice(lag + 64, n - 64)
+        before_err = float(np.mean((system_mix[sl] - game_voice[sl]) ** 2))
+        after_err = float(np.mean((cleaned[sl] - game_voice[sl]) ** 2))
+        atten_db = 10.0 * np.log10(before_err / max(after_err, 1e-12))
+        self.assertGreater(atten_db, 25.0, f"Expected >25 dB Discord cancellation, got {atten_db:.1f} dB")
+
+    def test_subtract_reference_handles_fractional_delay(self):
+        from audio_buffer import CAPTURE_SAMPLE_RATE, subtract_reference_tracks
+
+        rng = np.random.default_rng(7)
+        sr = CAPTURE_SAMPLE_RATE
+        n = sr * 2
+        t = np.arange(n, dtype=np.float32) / float(sr)
+        game = np.column_stack((0.2 * np.sin(2.0 * np.pi * 220.0 * t), 0.2 * np.sin(2.0 * np.pi * 260.0 * t))).astype(
+            np.float32
+        )
+        # Smooth bandlimited Discord signal shifted by 142.4 samples
+        raw = rng.standard_normal((n, 2)).astype(np.float32) * 0.3
+        kernel = np.hanning(15).astype(np.float32)
+        kernel /= kernel.sum()
+        discord = np.column_stack(
+            (np.convolve(raw[:, 0], kernel, mode="same"), np.convolve(raw[:, 1], kernel, mode="same"))
+        ).astype(np.float32)
+
+        x_src = np.arange(n, dtype=np.float64)
+        x_shift = x_src - 142.4
+        shifted = np.column_stack(
+            (
+                np.interp(x_shift, x_src, discord[:, 0], left=0.0, right=0.0),
+                np.interp(x_shift, x_src, discord[:, 1], left=0.0, right=0.0),
+            )
+        ).astype(np.float32)
+        system_mix = game + 0.65 * shifted
+
+        cleaned = subtract_reference_tracks(system_mix, [discord], sr)
+        sl = slice(256, n - 256)
+        before_err = float(np.mean((system_mix[sl] - game[sl]) ** 2))
+        after_err = float(np.mean((cleaned[sl] - game[sl]) ** 2))
+        atten_db = 10.0 * np.log10(before_err / max(after_err, 1e-12))
+        self.assertGreater(atten_db, 25.0, f"Expected >25 dB fractional-delay cancellation, got {atten_db:.1f} dB")
+
+    def test_subtract_reference_skips_uncorrelated_app(self):
+        from audio_buffer import CAPTURE_SAMPLE_RATE, subtract_reference_tracks
+
+        rng = np.random.default_rng(99)
+        sr = CAPTURE_SAMPLE_RATE
+        n = sr
+        game = rng.standard_normal((n, 2)).astype(np.float32) * 0.2
+        unrelated = rng.standard_normal((n, 2)).astype(np.float32) * 0.2
+
+        cleaned = subtract_reference_tracks(game, [unrelated], sr)
+        np.testing.assert_allclose(cleaned, game, atol=1e-6)
+
+    def test_choose_channels_prefers_game_voice_without_doubling_raw_game(self):
+        from audio_buffer import ChannelClip, choose_default_channels, choose_fast_clip_channels
+
+        dummy = np.zeros((480, 2), dtype=np.float32)
+        peaks = np.zeros(120, dtype=np.float32)
+        chs = [
+            ChannelClip("__game_clean__", "Cod + Voice", "game_voice", dummy, 48000, -10.0, -20.0, 10, peaks),
+            ChannelClip("cod", "Cod", "game", dummy, 48000, -9.0, -19.0, 10, peaks),
+            ChannelClip("discord", "Discord", "app", dummy, 48000, -6.0, -15.0, 10, peaks),
+        ]
+        self.assertEqual(choose_default_channels(chs), ["__game_clean__"])
+        self.assertEqual(choose_fast_clip_channels(chs), ["__game_clean__"])
+
+    def test_clean_game_voice_config_persistence(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            default_loaded = hotkeys.load_config(path=cfg_path)
+            self.assertTrue(default_loaded["clean_game_voice"])
+
+            cfg = dict(default_loaded)
+            cfg["clean_game_voice"] = False
+            hotkeys.save_config(cfg, path=cfg_path)
+            reloaded = hotkeys.load_config(path=cfg_path)
+            self.assertFalse(reloaded["clean_game_voice"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

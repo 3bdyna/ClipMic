@@ -2350,6 +2350,7 @@ class ChannelPickerDialog(QDialog):
     preview_done = Signal(int)
 
     _BADGE_STYLES: dict[str, tuple[str, str]] = {
+        "game_voice": ("picker.badge_game_voice", "background: #132A26; color: #5EEAD4; border: 1px solid #1F5B50;"),
         "game": ("picker.badge_game", "background: #18231F; color: #89C2A4; border: 1px solid #2A4037;"),
         "app": ("picker.badge_app", "background: #1C1C22; color: #A1A1AA; border: 1px solid #2D2D36;"),
         "mic": ("picker.badge_mic", "background: #2E2417; color: #E2C08D; border: 1px solid #4F3D24;"),
@@ -2453,7 +2454,8 @@ class ChannelPickerDialog(QDialog):
 
             badge_key, badge_css = self._BADGE_STYLES.get(ch.kind, self._BADGE_STYLES["app"])
             badge = QLabel(t(badge_key))
-            badge.setFixedWidth(52)
+            badge.setMinimumWidth(52)
+            badge.setMaximumWidth(74)
             badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
             badge.setStyleSheet(f"{badge_css} border-radius: 5px; padding: 1px 6px; font-size: 10px; font-weight: 600;")
             name_col.addWidget(name_lbl)
@@ -4421,6 +4423,12 @@ class MainWindow(QMainWindow):
         listen_row.addWidget(self._loopback_combo, 1)
         listen_outer.addLayout(listen_row)
 
+        self._clean_voice_chk = QCheckBox(t("main.clean_game_voice_chk"))
+        self._clean_voice_chk.setChecked(bool(self._config.get("clean_game_voice", True)))
+        self._clean_voice_chk.setToolTip(t("main.clean_game_voice_tooltip"))
+        self._clean_voice_chk.toggled.connect(self._on_clean_game_voice_changed)
+        listen_outer.addWidget(self._clean_voice_chk)
+
         # Rolling buffer duration selector (recessed segmented control + compact stepper)
         buf_row = QHBoxLayout()
         buf_row.setSpacing(8)
@@ -4686,6 +4694,8 @@ class MainWindow(QMainWindow):
         self._loopback_combo.setToolTip(t("main.loopback_tooltip"))
         if self._loopback_combo.count() > 0:
             self._loopback_combo.setItemText(0, t("main.loopback_default"))
+        self._clean_voice_chk.setText(t("main.clean_game_voice_chk"))
+        self._clean_voice_chk.setToolTip(t("main.clean_game_voice_tooltip"))
 
         self._buf_lbl.setText(t("main.buffer_label"))
         for sec, pbtn in self._buf_preset_btns.items():
@@ -5387,6 +5397,12 @@ class MainWindow(QMainWindow):
                 t("update.download_failed_body", err=str(exc)),
             )
 
+    def _on_clean_game_voice_changed(self, checked: bool) -> None:
+        self._config["clean_game_voice"] = bool(checked)
+        self._on_save_state(self._config, self._clips)
+        if hasattr(self._ring, "set_clean_game_voice"):
+            self._ring.set_clean_game_voice(bool(checked))
+
     def _on_loopback_changed(self) -> None:
         dev = self._loopback_combo.currentData()
         self._config["loopback_device"] = dev
@@ -5585,6 +5601,9 @@ class MainWindow(QMainWindow):
         if worker is not None:
             worker.deleteLater()
         self._apo_btn.setDisabled(False)
+        if hasattr(self._ring, "restart_mic"):
+            self._ring.restart_mic()
+        self._refresh_devices()
         self._refresh_status()
         if log_text.startswith("ERROR:") or (exit_code != 0 and log_text):
             QMessageBox.warning(self, t("main.err_apo_setup_title"), log_text.splitlines()[0])

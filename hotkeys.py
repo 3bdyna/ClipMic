@@ -34,6 +34,7 @@ DEFAULT_CONFIG = {
     "mic_volume": 1.0,
     "mic_device": None,
     "include_discord": True,
+    "clean_game_voice": True,
     "loopback_device": None,
     "minimize_to_tray": True,
     "buffer_seconds": DEFAULT_BUFFER_SECONDS,
@@ -187,6 +188,7 @@ def load_config(path: Optional[Path] = None) -> dict:
     if not isinstance(cfg.get("fast_clip_effect"), str) or not cfg["fast_clip_effect"].strip():
         cfg["fast_clip_effect"] = "normal"
     cfg["bg_mute_percent"] = clamp_bg_mute_percent(cfg.get("bg_mute_percent", 0))
+    cfg["clean_game_voice"] = bool(cfg.get("clean_game_voice", True))
     cfg["language"] = normalize_language(cfg.get("language", "en"))
     return cfg
 
@@ -203,6 +205,7 @@ def save_config(cfg: dict, path: Optional[Path] = None) -> None:
     if not isinstance(out.get("fast_clip_effect"), str) or not out["fast_clip_effect"].strip():
         out["fast_clip_effect"] = "normal"
     out["bg_mute_percent"] = clamp_bg_mute_percent(out.get("bg_mute_percent", 0))
+    out["clean_game_voice"] = bool(out.get("clean_game_voice", True))
     out["language"] = normalize_language(out.get("language", "en"))
     _atomic_write_text(target, json.dumps(out, indent=2))
 

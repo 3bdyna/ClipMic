@@ -253,6 +253,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             mic_device=config.get("mic_device"),
             capture_mic=True,
             auto_reconnect=True,
+            clean_game_voice=bool(config.get("clean_game_voice", True)),
         )
     except Exception as exc:
         logger.warning("Initial audio capture start failed (watchdog active): %s", exc)

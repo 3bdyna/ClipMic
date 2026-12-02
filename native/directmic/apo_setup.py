@@ -675,6 +675,41 @@ def _harden_dll_acls() -> None:
     ])
 
 
+def _write_mapped_file_with_retry(path: Path, data: bytes, timeout_s: float = 4.0) -> None:
+    """Write a memory-mapped ring file, retrying briefly while audiodg.exe finishes unmapping."""
+    deadline = time.perf_counter() + timeout_s
+    last_exc: Optional[OSError] = None
+    while True:
+        try:
+            path.write_bytes(data)
+            return
+        except OSError as exc:
+            last_exc = exc
+            # Errno 22 (ERROR_USER_MAPPED_FILE=1224), PermissionError (5), or sharing violation (32)
+            winerr = getattr(exc, "winerror", None)
+            if exc.errno not in (13, 22) and winerr not in (5, 32, 1224):
+                raise
+            if time.perf_counter() >= deadline:
+                raise last_exc
+            time.sleep(0.1)
+
+
+def _copy_dll_with_retry(src: Path, dst: Path, timeout_s: float = 4.0) -> None:
+    """Copy clipmic_apo.dll, retrying briefly while audiodg.exe finishes releasing the old DLL."""
+    deadline = time.perf_counter() + timeout_s
+    while True:
+        try:
+            shutil.copy2(src, dst)
+            return
+        except OSError as exc:
+            winerr = getattr(exc, "winerror", None)
+            if exc.errno not in (13, 22) and winerr not in (5, 32, 1224):
+                raise
+            if time.perf_counter() >= deadline:
+                raise
+            time.sleep(0.1)
+
+
 def _ensure_data_dir_and_ring() -> None:
     """Set hardened ACLs on %ProgramData%\\ClipMic\\MicPlugin and pre-create user-writable ring.bin."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -697,7 +732,7 @@ def _ensure_data_dir_and_ring() -> None:
         0, 0, 0, 0, 1.0, 1.0, 0, 0, 0, 0,
     )
     if not RING_PATH.exists() or RING_PATH.stat().st_size != total_bytes:
-        RING_PATH.write_bytes(buf)
+        _write_mapped_file_with_retry(RING_PATH, bytes(buf))
     # ring.bin: writable by audiodg.exe (S-1-5-19 + S-1-5-33) AND the current user (Authenticated Users)
     _run_hidden([
         "icacls", str(RING_PATH),
@@ -715,7 +750,7 @@ def _ensure_data_dir_and_ring() -> None:
         0, 0, 0,
     )
     if not RENDER_RING_PATH.exists() or RENDER_RING_PATH.stat().st_size != RENDER_TOTAL_BYTES:
-        RENDER_RING_PATH.write_bytes(rbuf)
+        _write_mapped_file_with_retry(RENDER_RING_PATH, bytes(rbuf))
     _run_hidden([
         "icacls", str(RENDER_RING_PATH),
         "/inheritance:r",
@@ -1025,18 +1060,10 @@ def install_apo(
     if timings_ms is not None:
         timings_ms["hash_check_ms"] = (time.perf_counter() - t0) * 1000.0
 
-    if not up_to_date:
-        t0 = time.perf_counter()
-        _ensure_data_dir_and_ring()
-        if timings_ms is not None:
-            timings_ms["ensure_dir_ring_ms"] = (time.perf_counter() - t0) * 1000.0
-    elif timings_ms is not None:
-        timings_ms["ensure_dir_ring_ms"] = 0.0
-
     # Query default render endpoints BEFORE stopping Audiosrv (COM needs Audiosrv running)
     default_render_guids = get_default_render_guids()
 
-    # Stop Audiosrv BEFORE copying DLL (if needed) and editing FxProperties
+    # Stop Audiosrv BEFORE resizing ring files, copying DLL, and editing FxProperties
     slot_used = "EFX"
     try:
         t0 = time.perf_counter()
@@ -1046,8 +1073,13 @@ def install_apo(
 
         if not up_to_date:
             t0 = time.perf_counter()
+            _ensure_data_dir_and_ring()
+            if timings_ms is not None:
+                timings_ms["ensure_dir_ring_ms"] = (time.perf_counter() - t0) * 1000.0
+
+            t0 = time.perf_counter()
             if src_dll.resolve() != INSTALL_DLL.resolve():
-                shutil.copy2(src_dll, INSTALL_DLL)
+                _copy_dll_with_retry(src_dll, INSTALL_DLL)
             if timings_ms is not None:
                 timings_ms["copy_dll_ms"] = (time.perf_counter() - t0) * 1000.0
 
@@ -1056,6 +1088,7 @@ def install_apo(
             if timings_ms is not None:
                 timings_ms["icacls_dll_ms"] = (time.perf_counter() - t0) * 1000.0
         elif timings_ms is not None:
+            timings_ms["ensure_dir_ring_ms"] = 0.0
             timings_ms["copy_dll_ms"] = 0.0
             timings_ms["icacls_dll_ms"] = 0.0
 
@@ -1106,15 +1139,14 @@ def install_render_apo(
     _enable_privileges("SeBackupPrivilege", "SeRestorePrivilege")
     t_total = time.perf_counter()
     up_to_date = _is_install_up_to_date(src_dll)
-    if not up_to_date:
-        _ensure_data_dir_and_ring()
 
     installed: list[str] = []
     try:
         _stop_audiosrv()
         if not up_to_date:
+            _ensure_data_dir_and_ring()
             if src_dll.resolve() != INSTALL_DLL.resolve():
-                shutil.copy2(src_dll, INSTALL_DLL)
+                _copy_dll_with_retry(src_dll, INSTALL_DLL)
             _harden_dll_acls()
         _register_com()
         for rguid in targets:

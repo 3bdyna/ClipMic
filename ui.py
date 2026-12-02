@@ -5644,21 +5644,35 @@ class MainWindow(QMainWindow):
         self._apo_btn.setDisabled(True)
         self._apo_btn.setText(t(btn_key))
         self._status_bar_lbl.setText(t(status_key))
+        # Release ClipMic's own memory-mapped views on ring.bin / render_ring.bin
+        # so the elevated installer can resize/upgrade them without ERROR_USER_MAPPED_FILE.
+        if hasattr(self._ring, "pause_rendertap"):
+            self._ring.pause_rendertap()
+        try:
+            self._injector._ring.close()
+        except Exception:
+            pass
         try:
             h_process, cancelled = apo_setup.launch_elevated(action, guid)
         except OSError as exc:
+            if hasattr(self._ring, "resume_rendertap"):
+                self._ring.resume_rendertap()
             self._apo_btn.setDisabled(False)
             self._refresh_status()
             QMessageBox.warning(self, t("main.err_apo_setup_title"), str(exc))
             return
 
         if cancelled:
+            if hasattr(self._ring, "resume_rendertap"):
+                self._ring.resume_rendertap()
             self._apo_btn.setDisabled(False)
             self._refresh_status()
             self._status_bar_lbl.setText(t("main.apo_uac_cancelled"))
             return
 
         if not h_process:
+            if hasattr(self._ring, "resume_rendertap"):
+                self._ring.resume_rendertap()
             self._apo_btn.setDisabled(False)
             self._refresh_status()
             return
@@ -5675,6 +5689,8 @@ class MainWindow(QMainWindow):
         if worker is not None:
             worker.deleteLater()
         self._apo_btn.setDisabled(False)
+        if hasattr(self._ring, "resume_rendertap"):
+            self._ring.resume_rendertap()
         if hasattr(self._ring, "restart_mic"):
             self._ring.restart_mic()
         self._start_device_scan()

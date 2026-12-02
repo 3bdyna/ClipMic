@@ -3257,6 +3257,7 @@ class MultiChannelCapture:
         self._fallback_ring = LoopbackRingBuffer(duration_s=self.duration_s, on_status_change=self._on_fallback_status)
 
         self._rendertap_handle: Optional[int] = None
+        self._rendertap_paused: bool = False
         self._dev_console_handle: Optional[int] = None
         self._dev_comms_handle: Optional[int] = None
         self._active_console_id: Optional[str] = None
@@ -3340,6 +3341,21 @@ class MultiChannelCapture:
         if h_com:
             self._lib.destroy(h_com)
 
+    def pause_rendertap(self) -> None:
+        """Temporarily close ClipMic's render_ring.bin mapping (e.g. during elevated APO install/upgrade)."""
+        self._rendertap_paused = True
+        rt = self._rendertap_handle
+        self._rendertap_handle = None
+        if rt:
+            self._lib.rendertap_destroy(rt)
+
+    def resume_rendertap(self) -> None:
+        """Re-open ClipMic's render_ring.bin mapping after elevated APO setup finishes."""
+        self._rendertap_paused = False
+        if self._running and self._use_procloop and self.clean_game_voice and not self._rendertap_handle:
+            if self._lib.has_rendertap():
+                self._rendertap_handle = self._lib.rendertap_create(self.duration_s)
+
     def _sync_clean_voice_capture(self, has_game: bool) -> None:
         """Keep Tier 1 RenderTap running and open Tier 2 native dual-endpoint loopback lazily only when needed."""
         if not self._running or not self._use_procloop:
@@ -3356,7 +3372,7 @@ class MultiChannelCapture:
             return
 
         # Tier 1: ultra-lightweight Pre-Mix Render SFX reader (allocates slot RAM only if Render APO is active)
-        if not self._rendertap_handle and self._lib.has_rendertap():
+        if not self._rendertap_paused and not self._rendertap_handle and self._lib.has_rendertap():
             self._rendertap_handle = self._lib.rendertap_create(self.duration_s)
 
         premix_live = bool(self._rendertap_handle and self._lib.rendertap_active_mask(self._rendertap_handle) != 0)

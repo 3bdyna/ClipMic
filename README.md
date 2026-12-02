@@ -19,7 +19,8 @@
 ## Features
 
 - **Direct Microphone Audio Injection (No Virtual Audio Cables):** Play clips straight through your real physical microphone into Discord, games, and voice chat using ClipMic's DirectMic Windows APO (`clipmic_apo.dll`), with separate **Clip Mic** and **Speaker Monitor** volume controls.
-- **Instant-Replay Rolling Audio Clipper (Per-App WASAPI):** Continuously buffer the last **5–180 seconds** of audio from individual apps or games via per-process WASAPI loopback capture (`clipmic_procloop.dll`) alongside an optional microphone track, with automatic system loopback fallback. Hit `F8` for an instant clip or `F9` to freeze the buffer and mix specific channels.
+- **Clean In-Game Voice Chat Capture (0% Discord Bleed):** Captures both game audio and hidden in-game/proximity voice chat (Call of Duty, Valorant, Fortnite, and more) in a dedicated **`Game + Voice`** channel with **zero Discord or background app bleed** using ClipMic's read-only 16-slot Pre-Mix Render APO (`ClipMicRenderAPO`) — works with stereo, surround, spatial/Dolby, dual-endpoint ChatMix (Astro/Arctis/Sonar), and Bluetooth headsets while preserving your headset's vendor audio enhancements.
+- **Ultra-Lightweight Native C++ Rolling Audio Clipper:** Continuously buffer the last **5–180 seconds** of audio per app alongside your microphone using native zero-GIL C++ WASAPI capture (`clipmic_procloop.dll`) with lazy-on-signal RAM allocation (~0.1% CPU, 0 KB/s idle disk I/O, and automatic recovery if Windows Audio restarts or you switch headsets). Hit `F8` for an instant clip or `F9` to freeze the buffer and mix specific channels.
 - **Global Hotkeys, Waveform Trimming & FFmpeg Audio Effects:** Trigger soundboard clips from anywhere with system-wide Win32 hotkeys, trim clips visually on an interactive waveform, apply built-in or custom FFmpeg audio effects, drag and drop audio/video files to import, and export to MP3.
 - **Multi-Language UI & Verified Updates:** Includes English and Arabic with full right-to-left (RTL) layout support, system tray integration, a clean per-user Windows installer, and a built-in updater that verifies every release against `SHA256SUMS.txt`.
 
@@ -57,7 +58,7 @@ Adjust pitch, speed, wobble, crunch, tone, and echo with live preview, or use a 
 ## Download & Install
 
 1. Download **`ClipMic-Setup-*.exe`** from [**GitHub Releases**](https://github.com/3bdyna/clipmic/releases/latest).
-2. Run the installer for a clean per-user Windows 10/11 install (administrator rights are only requested if you enable **Direct Mic** inside the app).
+2. Run the installer for a clean per-user Windows 10/11 install (administrator rights are only requested if you enable **Direct Mic** or **Pre-Mix Clean Game Voice** inside the app, with 1-click full restore).
 
 > **Windows SmartScreen:** Because ClipMic is an unsigned open-source app, Windows Defender SmartScreen may show *"Windows protected your PC"*. Click **More info** → **Run anyway** to install.
 

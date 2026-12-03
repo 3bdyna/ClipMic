@@ -1364,6 +1364,49 @@ class TestCleanGameVoiceSubtraction(unittest.TestCase):
         self.assertFalse(has_vc_none)
         self.assertIsNone(clean_none)
 
+    def test_isolate_premix_skips_quiet_secondary_game_bus_without_comb_filtering(self):
+        from audio_buffer import CAPTURE_SAMPLE_RATE, isolate_premix_game_voice
+
+        rng = np.random.default_rng(123)
+        sr = CAPTURE_SAMPLE_RATE
+        n = sr * 6  # 6s clip
+
+        def speech_like(length: int, f0: float, amp: float) -> np.ndarray:
+            t = np.arange(length, dtype=np.float64) / float(sr)
+            phase = 2.0 * np.pi * (f0 * t + 7.0 * np.sin(2.0 * np.pi * 2.4 * t) / (2.0 * np.pi * 2.4))
+            sig = sum((1.0 / k) * np.sin(k * phase + rng.uniform(0, 2 * np.pi)) for k in range(1, 9))
+            env = np.clip(0.5 + 0.6 * np.sin(2.0 * np.pi * 3.5 * t + rng.uniform(0, 6)), 0.0, 1.0)
+            x = (sig * 0.35 + rng.standard_normal(length) * 0.15) * env
+            x = x / (np.sqrt(np.mean(x ** 2)) + 1e-9) * amp
+            return np.column_stack((x, x)).astype(np.float32)
+
+        # Loud primary CoD SFX + quieter 1.5s secondary CoD bus (already summed inside CoD per-app loopback!)
+        cod_main = speech_like(n, 95.0, 0.14)
+        cod_sec = np.zeros((n, 2), dtype=np.float32)
+        cod_sec[sr : int(2.5 * sr)] = speech_like(int(1.5 * sr), 180.0, 0.04)
+        # Per-app CoD loopback contains BOTH shifted by 15ms vs RenderTap
+        cod_procloop = np.roll(cod_main + cod_sec, int(0.015 * sr), axis=0)
+        # Independent hidden CoD voice at the EXACT same 95Hz pitch as cod_main!
+        hidden_vc = np.zeros((n, 2), dtype=np.float32)
+        hidden_vc[3 * sr : 5 * sr] = speech_like(2 * sr, 95.0, 0.08)
+        discord = speech_like(n, 130.0, 0.12)
+        discord_slot = np.roll(discord, -int(0.020 * sr), axis=0)
+
+        clean, has_vc = isolate_premix_game_voice(
+            [(0, cod_main), (0, cod_sec), (1, hidden_vc), (0, discord_slot)],
+            [cod_procloop],
+            [discord],
+            sr,
+        )
+        self.assertTrue(has_vc)
+        self.assertIsNotNone(clean)
+        # During 1s..2.5s (where cod_sec played), clean must equal cod_procloop with ZERO comb-filtered double audio!
+        diff_sec = clean[sr : int(2.5 * sr)] - cod_procloop[sr : int(2.5 * sr)]
+        self.assertLess(float(np.sqrt(np.mean(diff_sec ** 2))), 1e-4)
+        # During 3s..5s (where hidden_vc spoke), clean must contain hidden_vc intact!
+        diff_vc = clean[3 * sr : 5 * sr] - (cod_procloop[3 * sr : 5 * sr] + hidden_vc[3 * sr : 5 * sr])
+        self.assertLess(float(np.sqrt(np.mean(diff_vc ** 2))), 1e-3)
+
     def test_procloop_dll_exposes_native_device_mic_and_rendertap(self):
         from audio_buffer import _ProcLoopLib
         from native.directmic import apo_setup

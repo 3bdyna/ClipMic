@@ -1695,11 +1695,11 @@ private:
         }
 
         int64_t qpc = queryQpcNow();
-        MemoryBarrier();
-        m_slot->write_pos = wp + frames;
         m_slot->last_write_qpc = qpc;
         m_slot->tick = now;
         if (hasSig) m_slot->last_signal_qpc = qpc;
+        MemoryBarrier();
+        m_slot->write_pos = wp + frames;
     }
 
     LONG m_ref = 1;

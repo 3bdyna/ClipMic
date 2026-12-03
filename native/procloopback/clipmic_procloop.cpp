@@ -385,24 +385,47 @@ struct ProcLoopSession {
         filled = (filled + count > capacity_frames) ? capacity_frames : (filled + count);
     }
 
-    void PadGapToQpcLocked(int64_t now_qpc, int64_t threshold_ms) {
-        if (last_write_qpc <= 0 || now_qpc <= last_write_qpc) {
-            last_write_qpc = now_qpc;
-            return;
-        }
+    void PadTrueGapLocked(int64_t end_qpc, uint32_t incoming_frames, int64_t threshold_ms) {
+        if (capacity_frames == 0) return;
         int64_t freq = QueryQpcFreq();
-        double dt_s = static_cast<double>(now_qpc - last_write_qpc) / static_cast<double>(freq);
-        if (dt_s * 1000.0 < static_cast<double>(threshold_ms)) {
+        int64_t chunk_qpc = (static_cast<int64_t>(incoming_frames) * freq) / kSampleRate;
+        int64_t chunk_start_qpc = end_qpc - chunk_qpc;
+        if (last_write_qpc <= 0) {
+            last_write_qpc = chunk_start_qpc;
             return;
         }
-        double frames_d = dt_s * static_cast<double>(kSampleRate);
+        if (chunk_start_qpc <= last_write_qpc) {
+            return;
+        }
+        double gap_s = static_cast<double>(chunk_start_qpc - last_write_qpc) / static_cast<double>(freq);
+        if (gap_s * 1000.0 < static_cast<double>(threshold_ms)) {
+            return;
+        }
+        double frames_d = gap_s * static_cast<double>(kSampleRate);
         uint32_t pad_frames = (frames_d >= static_cast<double>(capacity_frames))
             ? capacity_frames
             : static_cast<uint32_t>(frames_d);
         if (pad_frames > 0) {
             WriteSilenceLocked(pad_frames);
+            last_write_qpc += (static_cast<int64_t>(pad_frames) * freq) / kSampleRate;
         }
-        last_write_qpc = now_qpc;
+    }
+
+    void PadIdleGapLocked(int64_t now_qpc, int64_t trigger_ms, int64_t cushion_ms) {
+        if (last_write_qpc <= 0 || now_qpc <= last_write_qpc || capacity_frames == 0) return;
+        int64_t freq = QueryQpcFreq();
+        double dt_ms = (static_cast<double>(now_qpc - last_write_qpc) * 1000.0) / static_cast<double>(freq);
+        if (dt_ms < static_cast<double>(trigger_ms)) return;
+        double pad_s = (dt_ms - static_cast<double>(cushion_ms)) / 1000.0;
+        if (pad_s <= 0.0) return;
+        double frames_d = pad_s * static_cast<double>(kSampleRate);
+        uint32_t pad_frames = (frames_d >= static_cast<double>(capacity_frames))
+            ? capacity_frames
+            : static_cast<uint32_t>(frames_d);
+        if (pad_frames > 0) {
+            WriteSilenceLocked(pad_frames);
+            last_write_qpc += (static_cast<int64_t>(pad_frames) * freq) / kSampleRate;
+        }
     }
 };
 
@@ -627,10 +650,11 @@ static DWORD WINAPI CaptureThreadProc(LPVOID param) {
                 break;
             }
             if (wr == WAIT_TIMEOUT) {
-                // Keep timeline advancing with silence when the target app pauses audio output
+                // Keep timeline advancing with silence only after a genuine stream pause (>200ms),
+                // leaving a 100ms cushion so in-flight WASAPI packets are never preceded by fake silence.
                 {
                     std::lock_guard<std::mutex> lk(sess->buf_mtx);
-                    sess->PadGapToQpcLocked(QueryQpc(), 50);
+                    sess->PadIdleGapLocked(QueryQpc(), 200, 100);
                 }
                 // Periodically probe WASAPI so Audiosrv restarts / device invalidations
                 // exit immediately instead of padding silence forever on a dead IAudioClient.
@@ -689,10 +713,10 @@ static DWORD WINAPI CaptureThreadProc(LPVOID param) {
                             }
                         }
                         std::lock_guard<std::mutex> lk(sess->buf_mtx);
-                        // Pad any large prior silence gap before appending live audio
-                        sess->PadGapToQpcLocked(now_qpc, 80);
+                        // Only pad a genuine silence gap BEFORE this chunk's start timestamp
+                        sess->PadTrueGapLocked(now_qpc, num_frames, 120);
                         sess->WriteFramesFloatLocked(fptr, num_frames);
-                        sess->last_write_qpc = now_qpc;
+                        if (now_qpc > sess->last_write_qpc) sess->last_write_qpc = now_qpc;
                     } else {
                         const int16_t* sptr = reinterpret_cast<const int16_t*>(data);
                         for (size_t i = 0; i < total_samples; i += 4) {
@@ -703,15 +727,15 @@ static DWORD WINAPI CaptureThreadProc(LPVOID param) {
                             }
                         }
                         std::lock_guard<std::mutex> lk(sess->buf_mtx);
-                        sess->PadGapToQpcLocked(now_qpc, 80);
+                        sess->PadTrueGapLocked(now_qpc, num_frames, 120);
                         sess->WriteFramesInt16Locked(sptr, num_frames);
-                        sess->last_write_qpc = now_qpc;
+                        if (now_qpc > sess->last_write_qpc) sess->last_write_qpc = now_qpc;
                     }
                 } else if (num_frames > 0) {
                     std::lock_guard<std::mutex> lk(sess->buf_mtx);
-                    sess->PadGapToQpcLocked(now_qpc, 80);
+                    sess->PadTrueGapLocked(now_qpc, num_frames, 120);
                     sess->WriteSilenceLocked(num_frames);
-                    sess->last_write_qpc = now_qpc;
+                    if (now_qpc > sess->last_write_qpc) sess->last_write_qpc = now_qpc;
                 }
 
                 if (has_signal) {
@@ -806,6 +830,9 @@ struct RenderTapSlotBuf {
     int64_t last_write_qpc = 0;
     int64_t last_signal_qpc = 0;
     uint64_t last_active_tick = 0;
+    double resamp_pos = 0.0;
+    int16_t prev_sample[2] = {0, 0};
+    bool have_prev = false;
     bool active = false;
 
     void WriteI16Locked(const int16_t* stereo, uint32_t count) {
@@ -856,19 +883,45 @@ struct RenderTapSlotBuf {
         filled = (filled + count > capacity_frames) ? capacity_frames : (filled + count);
     }
 
-    void PadGapLocked(int64_t now_qpc, int64_t threshold_ms) {
-        if (last_write_qpc <= 0 || now_qpc <= last_write_qpc || ring.empty()) {
-            last_write_qpc = now_qpc;
+    void PadTrueGapLocked(int64_t end_qpc, uint32_t out_frames, int64_t threshold_ms) {
+        if (ring.empty() || capacity_frames == 0) return;
+        int64_t freq = QueryQpcFreq();
+        int64_t chunk_qpc = (static_cast<int64_t>(out_frames) * freq) / kSampleRate;
+        int64_t chunk_start_qpc = end_qpc - chunk_qpc;
+        if (last_write_qpc <= 0) {
+            last_write_qpc = chunk_start_qpc;
             return;
         }
-        double dt_s = static_cast<double>(now_qpc - last_write_qpc) / static_cast<double>(QueryQpcFreq());
-        if (dt_s * 1000.0 < static_cast<double>(threshold_ms)) return;
-        double frames_d = dt_s * static_cast<double>(kSampleRate);
+        if (chunk_start_qpc <= last_write_qpc) {
+            return;
+        }
+        double gap_s = static_cast<double>(chunk_start_qpc - last_write_qpc) / static_cast<double>(freq);
+        if (gap_s * 1000.0 < static_cast<double>(threshold_ms)) return;
+        double frames_d = gap_s * static_cast<double>(kSampleRate);
         uint32_t pad = (frames_d >= static_cast<double>(capacity_frames))
             ? capacity_frames
             : static_cast<uint32_t>(frames_d);
-        if (pad > 0) WriteSilenceLocked(pad);
-        last_write_qpc = now_qpc;
+        if (pad > 0) {
+            WriteSilenceLocked(pad);
+            last_write_qpc += (static_cast<int64_t>(pad) * freq) / kSampleRate;
+        }
+    }
+
+    void PadIdleGapLocked(int64_t now_qpc, int64_t trigger_ms, int64_t cushion_ms) {
+        if (last_write_qpc <= 0 || now_qpc <= last_write_qpc || ring.empty() || capacity_frames == 0) return;
+        int64_t freq = QueryQpcFreq();
+        double dt_ms = (static_cast<double>(now_qpc - last_write_qpc) * 1000.0) / static_cast<double>(freq);
+        if (dt_ms < static_cast<double>(trigger_ms)) return;
+        double pad_s = (dt_ms - static_cast<double>(cushion_ms)) / 1000.0;
+        if (pad_s <= 0.0) return;
+        double frames_d = pad_s * static_cast<double>(kSampleRate);
+        uint32_t pad = (frames_d >= static_cast<double>(capacity_frames))
+            ? capacity_frames
+            : static_cast<uint32_t>(frames_d);
+        if (pad > 0) {
+            WriteSilenceLocked(pad);
+            last_write_qpc += (static_cast<int64_t>(pad) * freq) / kSampleRate;
+        }
     }
 };
 
@@ -977,7 +1030,7 @@ static DWORD WINAPI RenderTapThreadProc(LPVOID param) {
                     lb.filled = 0;
                     lb.active = false;
                 } else if (lb.active) {
-                    lb.PadGapLocked(now_qpc, 60);
+                    lb.PadIdleGapLocked(now_qpc, 200, 100);
                 }
                 continue;
             }
@@ -999,25 +1052,40 @@ static DWORD WINAPI RenderTapThreadProc(LPVOID param) {
                 lb.generation = gen;
                 lb.mode = sm.mode;
                 lb.src_rate = rate;
+                lb.resamp_pos = 0.0;
+                lb.prev_sample[0] = 0;
+                lb.prev_sample[1] = 0;
+                lb.have_prev = false;
                 uint64_t wp0 = sm.write_pos;
+                MemoryBarrier();
                 uint64_t back0 = (wp0 > 4096) ? 4096 : wp0;
                 lb.shared_read_pos = wp0 - back0;
-                lb.last_write_qpc = now_qpc;
+                lb.last_write_qpc = 0;
                 lb.last_signal_qpc = sm.last_signal_qpc;
                 lb.active = true;
             }
+            if (lb.src_rate != rate) {
+                lb.src_rate = rate;
+                lb.resamp_pos = 0.0;
+                lb.have_prev = false;
+            }
             lb.mode = sm.mode;
-            lb.src_rate = rate;
             lb.last_active_tick = now;
 
             uint64_t wp = sm.write_pos;
+            MemoryBarrier();
+            int64_t sqpc = sm.last_write_qpc;
+            if (sqpc <= 0) sqpc = now_qpc;
+            int64_t s_sig_qpc = sm.last_signal_qpc;
             if (wp < lb.shared_read_pos || (wp - lb.shared_read_pos) > kRenderSlotFrames) {
                 uint64_t back = (wp > 2048) ? 2048 : wp;
                 lb.shared_read_pos = wp - back;
+                lb.resamp_pos = 0.0;
+                lb.have_prev = false;
             }
             uint32_t avail = static_cast<uint32_t>(wp - lb.shared_read_pos);
             if (avail == 0) {
-                lb.PadGapLocked(now_qpc, 60);
+                lb.PadIdleGapLocked(now_qpc, 200, 100);
                 continue;
             }
 
@@ -1038,38 +1106,62 @@ static DWORD WINAPI RenderTapThreadProc(LPVOID param) {
                     sring,
                     static_cast<size_t>(rem) * kChannels * sizeof(int16_t));
             }
+            MemoryBarrier();
+            uint64_t wp_after = sm.write_pos;
+            if (wp_after < lb.shared_read_pos || (wp_after - lb.shared_read_pos) > kRenderSlotFrames) {
+                // Writer lapped the ring mid-copy (heavy OS stall): discard torn copy and resync cleanly
+                lb.shared_read_pos = wp_after;
+                lb.resamp_pos = 0.0;
+                lb.have_prev = false;
+                continue;
+            }
             lb.shared_read_pos = wp;
 
-            int64_t sqpc = sm.last_write_qpc;
-            if (sqpc <= 0) sqpc = now_qpc;
-            if (sm.last_signal_qpc > lb.last_signal_qpc) {
-                lb.last_signal_qpc = sm.last_signal_qpc;
+            if (s_sig_qpc > lb.last_signal_qpc) {
+                lb.last_signal_qpc = s_sig_qpc;
             }
 
             if (rate == kSampleRate) {
-                lb.PadGapLocked(sqpc, 80);
+                lb.PadTrueGapLocked(sqpc, avail, 120);
                 lb.WriteI16Locked(scratch.data(), avail);
-                lb.last_write_qpc = sqpc;
+                if (sqpc > lb.last_write_qpc) lb.last_write_qpc = sqpc;
             } else {
-                uint32_t out_n = static_cast<uint32_t>(
-                    std::llround(static_cast<double>(avail) * (static_cast<double>(kSampleRate) / static_cast<double>(rate))));
-                if (out_n < 1) out_n = 1;
-                resamp.resize(static_cast<size_t>(out_n) * kChannels);
-                double step = (out_n > 1) ? static_cast<double>(avail - 1) / static_cast<double>(out_n - 1) : 0.0;
-                for (uint32_t i = 0; i < out_n; ++i) {
-                    double src_i = i * step;
-                    uint32_t idx0 = static_cast<uint32_t>(src_i);
-                    uint32_t idx1 = (idx0 + 1 < avail) ? (idx0 + 1) : idx0;
-                    float frac = static_cast<float>(src_i - static_cast<double>(idx0));
-                    for (uint32_t c = 0; c < kChannels; ++c) {
-                        float a = static_cast<float>(scratch[static_cast<size_t>(idx0) * kChannels + c]);
-                        float b = static_cast<float>(scratch[static_cast<size_t>(idx1) * kChannels + c]);
-                        resamp[static_cast<size_t>(i) * kChannels + c] = static_cast<int16_t>(std::lrintf(a + (b - a) * frac));
-                    }
+                // Continuous-phase linear resampler (zero block-boundary clicks on 16/24/44.1 kHz streams)
+                if (!lb.have_prev) {
+                    lb.prev_sample[0] = scratch[0];
+                    lb.prev_sample[1] = scratch[1];
+                    lb.resamp_pos = 0.0;
+                    lb.have_prev = true;
                 }
-                lb.PadGapLocked(sqpc, 80);
-                lb.WriteI16Locked(resamp.data(), out_n);
-                lb.last_write_qpc = sqpc;
+                double step = static_cast<double>(rate) / static_cast<double>(kSampleRate);
+                double limit = static_cast<double>(avail) - 1.0;
+                resamp.clear();
+                while (lb.resamp_pos < limit) {
+                    int32_t i0 = static_cast<int32_t>(std::floor(lb.resamp_pos));
+                    int32_t i1 = i0 + 1;
+                    if (i1 >= static_cast<int32_t>(avail)) i1 = static_cast<int32_t>(avail) - 1;
+                    float frac = static_cast<float>(lb.resamp_pos - static_cast<double>(i0));
+                    for (uint32_t c = 0; c < kChannels; ++c) {
+                        float a = (i0 < 0)
+                            ? static_cast<float>(lb.prev_sample[c])
+                            : static_cast<float>(scratch[static_cast<size_t>(i0) * kChannels + c]);
+                        float b = (i1 < 0)
+                            ? static_cast<float>(lb.prev_sample[c])
+                            : static_cast<float>(scratch[static_cast<size_t>(i1) * kChannels + c]);
+                        resamp.push_back(static_cast<int16_t>(std::lrintf(a + (b - a) * frac)));
+                    }
+                    lb.resamp_pos += step;
+                }
+                lb.prev_sample[0] = scratch[static_cast<size_t>(avail - 1) * kChannels];
+                lb.prev_sample[1] = scratch[static_cast<size_t>(avail - 1) * kChannels + 1];
+                lb.resamp_pos -= static_cast<double>(avail);
+
+                uint32_t out_n = static_cast<uint32_t>(resamp.size() / kChannels);
+                if (out_n > 0) {
+                    lb.PadTrueGapLocked(sqpc, out_n, 120);
+                    lb.WriteI16Locked(resamp.data(), out_n);
+                    if (sqpc > lb.last_write_qpc) lb.last_write_qpc = sqpc;
+                }
             }
         }
     }
@@ -1201,10 +1293,8 @@ __declspec(dllexport) uint32_t procloop_snapshot(
     auto* sess = reinterpret_cast<ProcLoopSession*>(handle);
 
     std::lock_guard<std::mutex> lk(sess->buf_mtx);
-    int64_t now_qpc = QueryQpc();
-    // Pad tail silence up to now_qpc so snapshot ends at wall-clock now
-    sess->PadGapToQpcLocked(now_qpc, 30);
-
+    // Read-only snapshot: NEVER mutate the live ring buffer with tail silence here
+    // (Python _align_raw_tracks aligns all tracks cleanly using out_end_qpc).
     if (out_sample_rate) *out_sample_rate = kSampleRate;
     if (out_end_qpc) *out_end_qpc = sess->last_write_qpc;
     if (out_qpc_freq) *out_qpc_freq = QueryQpcFreq();
@@ -1402,7 +1492,8 @@ __declspec(dllexport) uint32_t rendertap_snapshot_slot(
     if (!lb.active || lb.ring.empty() || lb.filled == 0) return 0;
 
     int64_t now_qpc = QueryQpc();
-    lb.PadGapLocked(now_qpc, 30);
+    // Read-only snapshot: NEVER mutate lb.ring with tail silence while live audio is in flight
+    // (Python _align_raw_tracks aligns all slots cleanly using out_end_qpc).
 
     if (out_mode) *out_mode = lb.mode;
     if (out_sample_rate) *out_sample_rate = kSampleRate;

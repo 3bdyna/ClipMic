@@ -2525,6 +2525,106 @@ def _active_max_corr(a: np.ndarray, b: np.ndarray, *, max_lag: int) -> float:
     return peak_val / (float(np.sqrt(ae * be)) + 1e-12)
 
 
+def _is_slot_contained_in_track(
+    slot: np.ndarray,
+    ref: np.ndarray,
+    sample_rate: int = CAPTURE_SAMPLE_RATE,
+    *,
+    max_lag: int = 19200,
+    match_corr: float = 0.55,
+) -> bool:
+    """Return True if pre-mix `slot` is already contained inside per-app track `ref`.
+
+    Uses regularized GCC-PHAT (phase-whitened cross-correlation) + positive regression slope
+    on the slot's active frames so:
+      - Quiet secondary game streams buried under loud explosions (e.g. CoD 3D/announcer bus)
+        are still recognized as already inside `Cod` (preventing comb-filtered double audio!).
+      - Independent hidden in-game voice chat (even at the exact same vocal pitch) has no
+        coherent phase spike and is preserved cleanly.
+      - Discord / background app streams are rejected 100%.
+    """
+    n = min(len(slot), len(ref))
+    if n < 64:
+        return False
+    am = slot[-n:].mean(axis=1).astype(np.float64)
+    bm = ref[-n:].mean(axis=1).astype(np.float64)
+    ae = float(np.dot(am, am))
+    be = float(np.dot(bm, bm))
+    if ae < 1e-7 * n or be < 1e-7 * n:
+        return False
+
+    blk = 960
+    nb = n // blk
+    act_mask: Optional[np.ndarray] = None
+    if nb >= 2:
+        a_blk = np.sqrt(np.mean(am[: nb * blk].reshape(nb, blk) ** 2, axis=1))
+        act_a = a_blk > max(1e-4, 0.08 * float(a_blk.max()))
+        if np.any(act_a):
+            act_mask = np.repeat(act_a, blk)
+
+    ml = min(max_lag, n // 2)
+    dec = 4 if n >= 48000 and ml >= 16 else (2 if n >= 16384 and ml >= 8 else 1)
+    if dec > 1:
+        nd = n // dec
+        ad = am[: nd * dec].reshape(nd, dec).mean(axis=1)
+        bd = bm[: nd * dec].reshape(nd, dec).mean(axis=1)
+    else:
+        nd = n
+        ad, bd = am, bm
+
+    nfft = 1 << (2 * nd - 1).bit_length()
+    Fa = np.fft.rfft(ad, n=nfft)
+    Fb = np.fft.rfft(bd, n=nfft)
+    G = Fa * np.conj(Fb)
+    mag = np.abs(G)
+    reg = 0.02 * float(np.mean(mag)) + 1e-12
+    phat = np.fft.irfft(G / (mag + reg), n=nfft)
+    ml_d = min(ml // dec + 2, nd // 2)
+    win = np.concatenate((phat[nfft - ml_d : nfft], phat[: ml_d + 1]))
+    pi = int(np.argmax(win))
+    peak_phat = float(win[pi])
+    excl = max(4, int(round(0.010 * sample_rate / dec)))
+    mask_sl = np.ones(len(win), dtype=bool)
+    mask_sl[max(0, pi - excl) : min(len(win), pi + excl + 1)] = False
+    noise_rms = float(np.sqrt(np.mean(win[mask_sl] ** 2))) + 1e-12 if np.any(mask_sl) else 1e-12
+    phat_snr = peak_phat / noise_rms
+
+    coarse = (pi - ml_d) * dec
+    best_lag = coarse
+    best_dot = -1e30
+    search_r = max(4, dec * 2)
+    for cand in range(max(-ml, coarse - search_r), min(ml, coarse + search_r) + 1):
+        if cand > 0:
+            val = float(np.dot(am[cand:], bm[: n - cand]))
+        elif cand < 0:
+            s = -cand
+            val = float(np.dot(am[: n - s], bm[s:]))
+        else:
+            val = float(np.dot(am, bm))
+        if val > best_dot:
+            best_dot = val
+            best_lag = cand
+
+    bm_al = _shift_1d(bm, best_lag)
+    if act_mask is not None:
+        aa = am[: nb * blk][act_mask]
+        bb = bm_al[: nb * blk][act_mask]
+    else:
+        aa, bb = am, bm_al
+
+    dot_ab = float(np.dot(aa, bb))
+    aa_e = float(np.dot(aa, aa)) + 1e-12
+    bb_e = float(np.dot(bb, bb)) + 1e-12
+    corr = dot_ab / float(np.sqrt(aa_e * bb_e))
+    alpha = dot_ab / aa_e
+
+    if corr >= match_corr and alpha > 0.0:
+        return True
+    if phat_snr >= 12.0 and corr >= 0.12 and 0.15 <= alpha <= 3.0:
+        return True
+    return False
+
+
 def isolate_premix_game_voice(
     premix_slots: list[tuple[int, np.ndarray]],
     game_tracks: list[np.ndarray],
@@ -2539,7 +2639,8 @@ def isolate_premix_game_voice(
     Because Windows instantiates Render SFX per stream BEFORE mixing, CoD's COMMUNICATIONS voice
     stream and Discord's stream live in completely separate slots and never mix together:
       - Any slot matching a non-game app (Discord, Chrome, Spotify, ...) is rejected 100%.
-      - Any slot matching a per-app game track (CoD SFX, Fortnite, ...) is skipped (already captured).
+      - Any slot already contained inside a per-app game track (including quieter secondary SFX
+        buses buried under explosions) is skipped so it is never comb-filtered / double-added.
       - Remaining audible slots (isolated in-game voice chat) are mixed cleanly with the primary game.
     Returns (clean_float32_audio_or_None, has_hidden_voice).
     """
@@ -2565,22 +2666,22 @@ def isolate_premix_game_voice(
         # 1. Reject 100% of any slot belonging to Discord / Chrome / background apps
         is_app = False
         for app_a in norm_apps:
-            if _active_max_corr(slot, app_a, max_lag=max_lag) >= match_corr:
+            if _is_slot_contained_in_track(slot, app_a, sample_rate, max_lag=max_lag, match_corr=match_corr):
                 is_app = True
                 break
         if is_app:
             continue
 
-        # 2. Skip slots that are already captured by per-app game loopback
+        # 2. Skip slots that are already contained in per-app game loopback (even quiet secondary buses)
         is_game_sfx = False
         for game_a in norm_games:
-            if _active_max_corr(slot, game_a, max_lag=max_lag) >= match_corr:
+            if _is_slot_contained_in_track(slot, game_a, sample_rate, max_lag=max_lag, match_corr=match_corr):
                 is_game_sfx = True
                 break
         if is_game_sfx:
             continue
 
-        # 3. Pure isolated hidden voice slot (zero Discord, zero subtraction artifacts!)
+        # 3. Pure isolated hidden voice slot (zero Discord, zero double-audio comb filtering!)
         pure_voice_slots.append(slot)
 
     if not pure_voice_slots:
@@ -3188,7 +3289,7 @@ def _align_raw_tracks(
         if end_qpc > 0 and ref_qpc > end_qpc and qpc_freq > 0:
             lag_s = (ref_qpc - end_qpc) / float(qpc_freq)
             max_lag_s = max(1.0, max_frames / float(sr))
-            if 0.015 < lag_s < max_lag_s:
+            if 0.002 < lag_s < max_lag_s:
                 lag_frames = min(max_frames, int(round(lag_s * sr)))
                 if lag_frames > 0:
                     pad = np.zeros((lag_frames, CAPTURE_CHANNELS), dtype=np.float32)

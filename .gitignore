@@ -16,10 +16,17 @@ dist/
 *.lib
 *.exp
 
-# Runtime / user data
+# Runtime / user data & secrets
 clips/
 clips.json
 config.json
+.env
+.env.*
+*.key
+*.pem
+*secret*
+*passwords*
+deploy_config.json
 *.log
 *.tmp
 

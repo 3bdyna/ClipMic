@@ -1,0 +1,588 @@
+"""Fairseq-free RVC v2 realtime voice conversion engine.
+
+Streaming path (48 kHz in/out): rolling 16 kHz context window -> ContentVec
+features -> FCPE/RMVPE pitch -> RVC v2 generator -> resample to 48 kHz.
+The offline path reuses the same pipeline with 4 s overlapping windows.
+
+PyTorch/transformers/torchfcpe/faiss are optional dependencies: the module
+imports cleanly without them and only raises when a voice is actually loaded.
+"""
+
+from __future__ import annotations
+
+import gc
+import logging
+import math
+import threading
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+import numpy as np
+
+from ai_worker.dsp import resample_audio, soft_limit
+from ai_worker.rvc_models import (
+    RMVPEPitchExtractor,
+    _import_torch,
+    build_synthesizer,
+    load_matching_state_dict,
+    torch_available,
+)
+
+_log = logging.getLogger(__name__)
+
+STREAM_SR = 48000
+MODEL_SR = 16000
+_F0_MIN = 50.0
+_F0_MAX = 1100.0
+_WINDOW_S = 4.0
+_WINDOW_OVERLAP_S = 0.5
+
+_CONFIG_KEYS = (
+    "spec_channels",
+    "segment_size",
+    "inter_channels",
+    "hidden_channels",
+    "filter_channels",
+    "n_heads",
+    "n_layers",
+    "kernel_size",
+    "p_dropout",
+    "resblock",
+    "resblock_kernel_sizes",
+    "resblock_dilation_sizes",
+    "upsample_rates",
+    "upsample_initial_channel",
+    "upsample_kernel_sizes",
+    "spk_embed_dim",
+    "gin_channels",
+    "sr",
+)
+
+
+# ----------------------------------------------------------------------
+# small helpers
+# ----------------------------------------------------------------------
+def _as_float(value: Any, default: float) -> float:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return default
+    return out if math.isfinite(out) else default
+
+
+def _read_wav_mono(path: Path) -> Tuple[np.ndarray, int]:
+    """Read any PCM/float WAV into ``(float32 mono, sample_rate)``."""
+    import wave
+
+    try:
+        with wave.open(str(path), "rb") as handle:
+            channels = int(handle.getnchannels())
+            width = int(handle.getsampwidth())
+            rate = int(handle.getframerate())
+            raw = handle.readframes(int(handle.getnframes()))
+        if width == 2:
+            data = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+        elif width == 1:
+            data = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        elif width == 3:
+            buf = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3).astype(np.int32)
+            ints = buf[:, 0] | (buf[:, 1] << 8) | (buf[:, 2] << 16)
+            ints = np.where(ints & 0x800000, ints - 0x1000000, ints)
+            data = ints.astype(np.float32) / 8388608.0
+        elif width == 4:
+            data = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+        else:
+            raise ValueError(f"unsupported WAV sample width: {width}")
+        if channels > 1 and data.size:
+            data = data.reshape(-1, channels).mean(axis=1)
+        return np.ascontiguousarray(data, dtype=np.float32), rate
+    except Exception as exc:
+        _log.debug("[rvc] wave reader failed (%s), trying soundfile", exc)
+
+    import soundfile as sf  # type: ignore
+
+    data, rate = sf.read(str(path), dtype="float32", always_2d=True)
+    return np.ascontiguousarray(data.mean(axis=1), dtype=np.float32), int(rate)
+
+
+def _write_wav_16bit(path: Path, audio: np.ndarray, sample_rate: int) -> None:
+    import wave
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pcm = np.clip(np.asarray(audio, dtype=np.float32).reshape(-1), -1.0, 1.0)
+    pcm = np.rint(pcm * 32767.0).astype("<i2")
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(int(sample_rate))
+        handle.writeframes(pcm.tobytes())
+
+
+def _resize_frames(values: np.ndarray, frames: int) -> np.ndarray:
+    arr = np.asarray(values, dtype=np.float32).reshape(-1)
+    if frames <= 0:
+        return np.zeros(0, dtype=np.float32)
+    if arr.size == 0:
+        return np.zeros(frames, dtype=np.float32)
+    if arr.size == frames:
+        return arr
+    idx = np.floor(np.arange(frames, dtype=np.float64) * arr.size / frames)
+    idx = np.clip(idx.astype(np.int64), 0, arr.size - 1)
+    return arr[idx]
+
+
+def _coarse_pitch(f0: np.ndarray) -> np.ndarray:
+    """RVC coarse pitch bins: 0 unvoiced, otherwise 1..255."""
+    hz = np.asarray(f0, dtype=np.float32).reshape(-1)
+    mel = 1127.0 * np.log(1.0 + np.maximum(hz, 0.0) / 700.0)
+    lo = 1127.0 * math.log(1.0 + _F0_MIN / 700.0)
+    hi = 1127.0 * math.log(1.0 + _F0_MAX / 700.0)
+    bins = (mel - lo) * 254.0 / (hi - lo) + 1.0
+    bins[hz <= 0.0] = 0.0
+    return np.clip(np.rint(bins), 0.0, 255.0).astype(np.int64)
+
+
+def _checkpoint_meta(checkpoint: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract ``(.pth config)`` version, sample rate, f0 flag and kwargs."""
+    args = checkpoint.get("config") if isinstance(checkpoint, dict) else None
+    kwargs = dict(zip(_CONFIG_KEYS, list(args or [])))
+    version = str(checkpoint.get("version") or "v2").strip().lower()
+    sr = int(_as_float(kwargs.get("sr"), 40000.0))
+    try:
+        use_f0 = int(checkpoint.get("f0", 1)) == 1
+    except (TypeError, ValueError):
+        use_f0 = True
+    return {"version": version, "sr": sr, "f0": use_f0, "kwargs": kwargs}
+
+
+# ----------------------------------------------------------------------
+# engine
+# ----------------------------------------------------------------------
+class RvcRealtimeEngine:
+    """Realtime/offline RVC v2 inference with a fairseq-free ContentVec."""
+
+    def __init__(self, models_dir: Path, device: str = "cuda", fp16: bool = True) -> None:
+        self.models_dir = Path(models_dir)
+        self.fp16 = bool(fp16)
+
+        self._torch = None
+        self._dtype = None
+        self.device = "cpu"
+        if torch_available():
+            torch = _import_torch()
+            self._torch = torch
+            if str(device).startswith("cuda") and torch.cuda.is_available():
+                self.device = "cuda"
+            self._dtype = (
+                torch.float16
+                if self.fp16 and self.device == "cuda"
+                else torch.float32
+            )
+
+        self._lock = threading.RLock()
+        self._hubert = None
+        self._model = None
+        self._voice_path: Optional[Path] = None
+        self._index = None
+        self._index_vectors: Optional[np.ndarray] = None
+        self._fcpe = None
+        self._rmvpe: Optional[RMVPEPitchExtractor] = None
+        self._f0_method = "fcpe"
+        self._tgt_sr = 40000
+        self._ready = False
+
+        self._pitch = 0.0
+        self._index_rate = 0.0
+        self._block_ms = 60.0
+        self._extra_time_s = 0.5
+        self._buf16 = np.zeros(0, dtype=np.float32)
+
+    # ------------------------------------------------------------------
+    # public API
+    # ------------------------------------------------------------------
+    def load_voice(self, voice_path: Path, index_path: Optional[Path] = None,
+                   f0_method: str = "fcpe") -> dict:
+        """Load an RVC ``.pth`` voice (+ optional FAISS index)."""
+        torch = _import_torch()
+        self._torch = torch
+        self._dtype = torch.float16 if (self.fp16 and self.device == "cuda") else torch.float32
+        path = Path(voice_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"RVC voice not found: {path}")
+
+        with self._lock:
+            self.unload()
+            checkpoint = torch.load(str(path), map_location="cpu")
+            if not isinstance(checkpoint, dict):
+                raise RuntimeError(f"Unsupported RVC checkpoint format: {path}")
+            weight = (
+                checkpoint.get("weight")
+                or checkpoint.get("model")
+                or checkpoint.get("state_dict")
+                or checkpoint
+            )
+            if not isinstance(weight, dict):
+                raise RuntimeError(f"RVC checkpoint has no weights: {path}")
+            meta = _checkpoint_meta(checkpoint)
+            kwargs = dict(meta["kwargs"])
+            kwargs["sr"] = meta["sr"]
+
+            g_key = "emb_g.weight"
+            emb_shape = getattr(weight.get(g_key), "shape", None)
+            if emb_shape is not None and len(emb_shape) > 0:
+                kwargs["spk_embed_dim"] = int(emb_shape[0])
+            post = weight.get("flow.flows.0.post.weight")
+            mean_only = True
+            if getattr(post, "shape", None) is not None:
+                half = int(kwargs.get("inter_channels", 192)) // 2
+                mean_only = int(post.shape[0]) == half
+            in_channels = 256 if meta["version"].startswith("v1") else 768
+
+            model = build_synthesizer(
+                sr=meta["sr"], f0=bool(meta["f0"]), in_channels=in_channels,
+                mean_only=mean_only, **kwargs,
+            )
+            loaded, skipped = load_matching_state_dict(model, weight)
+            model.eval().to(self.device)
+            if self._dtype == torch.float16:
+                model.half()
+            self._model = model
+            self._tgt_sr = int(getattr(model, "sr", meta["sr"]) or 40000)
+            self._voice_path = path
+
+            self._ensure_hubert()
+            self._load_index(index_path)
+            self._f0_method = str(f0_method or "fcpe").strip().lower()
+            if self._f0_method not in ("fcpe", "rmvpe"):
+                self._f0_method = "fcpe"
+            self._buf16 = np.zeros(0, dtype=np.float32)
+            self._ready = True
+
+        _log.info(
+            "[rvc] loaded %s (sr=%d f0=%s device=%s fp16=%s keys=%d skipped=%d)",
+            path.name, self._tgt_sr, meta["f0"], self.device,
+            self._dtype == torch.float16, loaded, skipped,
+        )
+        return {
+            "voice": str(path),
+            "name": path.stem,
+            "sr": self._tgt_sr,
+            "f0": bool(meta["f0"]),
+            "version": meta["version"],
+            "device": self.device,
+            "fp16": self._dtype == torch.float16,
+            "index": self._index is not None,
+            "keys_loaded": loaded,
+            "keys_skipped": skipped,
+        }
+
+    def update_params(self, params: dict) -> None:
+        """Apply live parameters (pitch, index_rate, f0_method, block timings)."""
+        if not isinstance(params, dict):
+            return
+        with self._lock:
+            if "pitch" in params:
+                value = _as_float(params.get("pitch"), self._pitch)
+                self._pitch = float(np.clip(value, -12.0, 12.0))
+            if "index_rate" in params:
+                value = _as_float(params.get("index_rate"), self._index_rate)
+                self._index_rate = float(np.clip(value, 0.0, 1.0))
+            if "f0_method" in params:
+                method = str(params.get("f0_method") or "").strip().lower()
+                if method in ("fcpe", "rmvpe"):
+                    self._f0_method = method
+            if "block_ms" in params:
+                value = _as_float(params.get("block_ms"), self._block_ms)
+                self._block_ms = float(np.clip(value, 10.0, 400.0))
+            if "extra_time_s" in params:
+                value = _as_float(params.get("extra_time_s"), self._extra_time_s)
+                self._extra_time_s = float(np.clip(value, 0.0, 5.0))
+
+    def process_chunk_48k(self, chunk_48k: np.ndarray) -> np.ndarray:
+        """Convert one 48 kHz block, returning exactly the same sample count."""
+        chunk = np.ascontiguousarray(np.asarray(chunk_48k, dtype=np.float32).reshape(-1))
+        if chunk.size == 0:
+            return chunk
+        with self._lock:
+            if not self._ready or self._model is None:
+                return np.zeros_like(chunk)
+
+            wav16 = resample_audio(chunk, STREAM_SR, MODEL_SR)
+            self._buf16 = (
+                np.concatenate([self._buf16, wav16]).astype(np.float32, copy=False)
+                if self._buf16.size else wav16.astype(np.float32, copy=False)
+            )
+            block_s = max(self._block_ms / 1000.0, 0.01)
+            window = int(MODEL_SR * float(np.clip(self._extra_time_s + block_s, 0.05, 6.0)))
+            if self._buf16.size > window:
+                self._buf16 = np.ascontiguousarray(self._buf16[-window:])
+
+            try:
+                audio = self._infer_window(self._buf16)
+            except Exception as exc:
+                _log.warning("[rvc] inference failed: %s", exc)
+                self._buf16 = np.zeros(0, dtype=np.float32)
+                return np.zeros_like(chunk)
+
+            need = max(1, int(round(wav16.size * self._tgt_sr / float(MODEL_SR))))
+            tail = audio[-need:] if audio.size > need else audio
+            out = resample_audio(tail, self._tgt_sr, STREAM_SR)
+            if out.size < chunk.size:
+                out = np.pad(out, (chunk.size - out.size, 0))
+            elif out.size > chunk.size:
+                out = out[-chunk.size:]
+            out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+            return np.ascontiguousarray(soft_limit(out, 0.98), dtype=np.float32)
+
+    def convert_file(self, src_wav: Path, dst_wav: Path) -> None:
+        """Offline conversion using 4 s windows with a 0.5 s crossfade."""
+        torch = _import_torch()
+        with self._lock:
+            if not self._ready or self._model is None:
+                raise RuntimeError("No RVC voice loaded")
+            audio, sr = _read_wav_mono(Path(src_wav))
+            wav16 = resample_audio(audio, sr, MODEL_SR)
+            win = int(MODEL_SR * _WINDOW_S)
+            overlap = int(MODEL_SR * _WINDOW_OVERLAP_S)
+            hop = max(1, win - overlap)
+            fade = int(overlap * STREAM_SR / MODEL_SR)
+
+            out = np.zeros(0, dtype=np.float32)
+            start = 0
+            while start < wav16.size:
+                segment = wav16[start:start + win]
+                if segment.size < 1600:
+                    break
+                with torch.inference_mode():
+                    piece = self._infer_window(segment)
+                piece = resample_audio(piece, self._tgt_sr, STREAM_SR)
+                if out.size == 0:
+                    out = piece.copy()
+                else:
+                    n = int(min(fade, out.size, piece.size))
+                    if n > 0:
+                        ramp = np.linspace(0.0, 1.0, n, dtype=np.float32)
+                        out[-n:] = out[-n:] * (1.0 - ramp) + piece[:n] * ramp
+                    out = np.concatenate([out, piece[n:]])
+                if segment.size < win:
+                    break
+                start += hop
+
+        out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+        _write_wav_16bit(Path(dst_wav), soft_limit(out, 0.98), STREAM_SR)
+
+    def reset_state(self) -> None:
+        """Drop the rolling context (e.g. after a stream restart)."""
+        with self._lock:
+            self._buf16 = np.zeros(0, dtype=np.float32)
+
+    def unload(self) -> None:
+        """Release every GPU/CPU model and tensor held by the engine."""
+        with self._lock:
+            self._ready = False
+            self._buf16 = np.zeros(0, dtype=np.float32)
+            self._index = None
+            self._index_vectors = None
+            self._fcpe = None
+            self._f0_extractor_rmvpe = None
+            self._rmvpe = None
+            self._hubert = None
+            self._model = None
+            self._voice_path = None
+        try:
+            gc.collect()
+        except Exception:
+            pass
+        torch = self._torch
+        if torch is not None and getattr(torch, "cuda", None) is not None:
+            try:
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                    torch.cuda.ipc_collect()
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------
+    # model loading helpers
+    # ------------------------------------------------------------------
+    def _ensure_hubert(self):
+        if self._hubert is not None:
+            return self._hubert
+        torch = self._torch or _import_torch()
+        try:
+            from transformers import HubertModel  # type: ignore
+        except Exception as exc:  # pragma: no cover
+            raise RuntimeError("transformers is required for RVC (HubertModel)") from exc
+
+        candidates = [
+            self.models_dir / "rvc" / "contentvec",
+            self.models_dir / "contentvec",
+        ]
+        folder = next((p for p in candidates if p.is_dir()), None)
+        if folder is None:
+            raise FileNotFoundError(
+                f"ContentVec model not found (expected {candidates[0]})"
+            )
+        try:
+            model = HubertModel.from_pretrained(str(folder), local_files_only=True)
+        except TypeError:  # very old transformers
+            model = HubertModel.from_pretrained(str(folder))
+        model.eval().to(self.device)
+        if self._dtype == torch.float16:
+            model.half()
+        self._hubert = model
+        return model
+
+    def _load_index(self, index_path: Optional[Path]) -> None:
+        if not index_path:
+            return
+        path = Path(index_path)
+        if not path.is_file():
+            _log.warning("[rvc] index not found: %s", path)
+            return
+        try:
+            import faiss  # type: ignore
+
+            index = faiss.read_index(str(path))
+            vectors = index.reconstruct_n(0, index.ntotal)
+            self._index = index
+            self._index_vectors = np.ascontiguousarray(vectors, dtype=np.float32)
+            _log.info("[rvc] loaded FAISS index %s (%d vectors)", path.name, index.ntotal)
+        except Exception as exc:
+            _log.warning("[rvc] FAISS index unavailable (%s)", exc)
+            self._index = None
+            self._index_vectors = None
+
+    # ------------------------------------------------------------------
+    # feature / pitch extraction
+    # ------------------------------------------------------------------
+    def _blend_index(self, feats):
+        if self._index is None or self._index_rate <= 0.0 or self._index_vectors is None:
+            return feats
+        torch = self._torch
+        arr = feats[0].detach().float().cpu().numpy()
+        try:
+            scores, ids = self._index.search(np.ascontiguousarray(arr, dtype=np.float32), 8)
+            valid = (ids >= 0).all(axis=1) & np.isfinite(scores).all(axis=1)
+            weight = 1.0 / np.square(np.maximum(scores, 1e-6))
+            weight = np.where(valid[:, None], weight, 0.0)
+            weight = weight / np.maximum(weight.sum(axis=1, keepdims=True), 1e-9)
+            neighbors = self._index_vectors[np.maximum(ids, 0)]
+            blended = np.einsum("bk,bkc->bc", weight, neighbors).astype(np.float32)
+            rate = float(self._index_rate)
+            arr = np.where(valid[:, None], rate * blended + (1.0 - rate) * arr, arr)
+        except Exception as exc:
+            _log.debug("[rvc] index blend skipped: %s", exc)
+        return torch.from_numpy(np.ascontiguousarray(arr, dtype=np.float32)).unsqueeze(0).to(self.device)
+
+    def _content_features(self, wav16: np.ndarray):
+        torch = self._torch
+        hubert = self._ensure_hubert()
+        tensor = torch.from_numpy(np.ascontiguousarray(wav16, dtype=np.float32)).unsqueeze(0)
+        tensor = tensor.to(self.device)
+        if self._dtype == torch.float16:
+            tensor = tensor.half()
+        with torch.inference_mode():
+            out = hubert(tensor, output_hidden_states=True, return_dict=True)
+            hidden = getattr(out, "hidden_states", None)
+            if hidden is not None and len(hidden) > 12:
+                feats = hidden[12]
+            else:  # pragma: no cover - defensive for odd transformer builds
+                feats = getattr(out, "last_hidden_state", out[0])
+        feats = torch.nan_to_num(feats.float(), nan=0.0, posinf=0.0, neginf=0.0)
+        return self._blend_index(feats)
+
+    def _ensure_fcpe(self):
+        if self._fcpe is not None:
+            return self._fcpe
+        try:
+            from torchfcpe import spawn_bundled_infer_model  # type: ignore
+        except Exception as exc:  # pragma: no cover
+            raise RuntimeError("torchfcpe is required for FCPE pitch") from exc
+        self._fcpe = spawn_bundled_infer_model(device=self.device)
+        return self._fcpe
+
+    def _ensure_rmvpe(self) -> Optional[RMVPEPitchExtractor]:
+        if self._rmvpe is not None:
+            return self._rmvpe
+        candidates = [self.models_dir / "rvc" / "rmvpe.pt", self.models_dir / "rmvpe.pt"]
+        path = next((p for p in candidates if p.is_file()), None)
+        if path is None:
+            return None
+        self._rmvpe = RMVPEPitchExtractor(
+            path, device=self.device, is_half=self._dtype == self._torch.float16
+        )
+        return self._rmvpe
+
+    def _fcpe_f0(self, wav16: np.ndarray) -> np.ndarray:
+        torch = self._torch
+        model = self._ensure_fcpe()
+        audio = torch.from_numpy(np.ascontiguousarray(wav16, dtype=np.float32))
+        audio = audio.unsqueeze(0).to(self.device)
+        with torch.inference_mode():
+            try:
+                out = model.infer(
+                    audio, sr=MODEL_SR, decoder="viterbi",
+                    f0_min=_F0_MIN, f0_max=_F0_MAX, interp_uv=False,
+                )
+            except TypeError:
+                out = model.infer(audio, sr=MODEL_SR)
+        if hasattr(out, "detach"):
+            out = out.detach().float().cpu().numpy()
+        f0 = np.asarray(out, dtype=np.float32).reshape(-1)
+        f0 = np.nan_to_num(f0, nan=0.0, posinf=0.0, neginf=0.0)
+        return np.maximum(f0, 0.0).astype(np.float32)
+
+    def _extract_f0(self, wav16: np.ndarray) -> np.ndarray:
+        if self._f0_method == "rmvpe":
+            extractor = self._ensure_rmvpe()
+            if extractor is None:
+                _log.warning("[rvc] rmvpe.pt missing, falling back to FCPE")
+            else:
+                try:
+                    return extractor.infer(wav16)
+                except Exception as exc:
+                    _log.warning("[rvc] RMVPE failed (%s), falling back to FCPE", exc)
+        try:
+            return self._fcpe_f0(wav16)
+        except Exception as exc:
+            _log.error("[rvc] pitch extraction failed: %s", exc)
+            return np.zeros(max(1, wav16.size // 160), dtype=np.float32)
+
+    # ------------------------------------------------------------------
+    # inference core
+    # ------------------------------------------------------------------
+    def _infer_window(self, wav16: np.ndarray) -> np.ndarray:
+        torch = self._torch
+        model = self._model
+        if model is None:
+            raise RuntimeError("No RVC voice loaded")
+        wav16 = np.ascontiguousarray(np.asarray(wav16, dtype=np.float32).reshape(-1))
+        if wav16.size < 1600:
+            wav16 = np.pad(wav16, (0, 1600 - wav16.size))
+
+        feats = self._content_features(wav16)
+        feats = torch.nn.functional.interpolate(
+            feats.transpose(1, 2), scale_factor=2.0, mode="nearest"
+        ).transpose(1, 2).contiguous()
+        p_len = int(feats.shape[1])
+        phone = feats.to(self._dtype) if self._dtype is not None else feats
+        lengths = torch.LongTensor([p_len]).to(self.device)
+        sid = torch.LongTensor([0]).to(self.device)
+
+        with torch.inference_mode():
+            if getattr(model, "use_f0", True):
+                f0 = self._extract_f0(wav16) * (2.0 ** (float(self._pitch) / 12.0))
+                f0 = _resize_frames(f0, p_len)
+                pitch = torch.from_numpy(_coarse_pitch(f0)).unsqueeze(0).long()
+                nsff0 = torch.from_numpy(f0.astype(np.float32)).unsqueeze(0)
+                pitch = pitch.to(self.device)
+                nsff0 = nsff0.to(self.device)
+                if self._dtype == torch.float16:
+                    nsff0 = nsff0.half()
+                audio = model.infer(phone, lengths, pitch, nsff0, sid)[0]
+            else:
+                audio = model.infer(phone, lengths, sid)[0]
+
+        out = audio[0, 0].float().cpu().numpy().astype(np.float32)
+        return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)

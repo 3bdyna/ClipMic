@@ -29,6 +29,7 @@ datas = [
     ('clipmic.ico', '.'),
     ('LICENSE', '.'),
     ('THIRD_PARTY_NOTICES.txt', '.'),
+    ('ai_worker', 'ai_worker'),
 ]
 binaries = [
     ('native\\directmic\\clipmic_apo.dll', 'native\\directmic'),
@@ -63,6 +64,8 @@ a = Analysis(
         'PySide6.QtSql', 'PySide6.Qt3DCore', 'PySide6.QtPdf',
         'PySide6.QtNetwork', 'PySide6.QtOpenGL', 'PySide6.QtOpenGLWidgets',
         'PySide6.QtDBus', 'PySide6.QtTest', 'PySide6.QtPrintSupport',
+        'torch', 'torchaudio', 'onnxruntime', 'transformers', 'faiss',
+        'librosa', 'torchfcpe',
     ],
     noarchive=False,
     optimize=1,

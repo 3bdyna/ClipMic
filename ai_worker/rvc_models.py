@@ -1,0 +1,966 @@
+"""Fairseq-free PyTorch building blocks for RVC v2 (and v1) voice models.
+
+The module is import-safe without PyTorch: every class is defined, but the
+constructors raise a clear :class:`RuntimeError` when torch is missing.  The
+architecture mirrors the community ``.pth`` checkpoints, i.e. the state-dict
+keys look like ``enc_p.*``, ``flow.*``, ``dec.*`` and ``emb_g.*``.
+
+A compact RMVPE pitch extractor (DeepUNet + BiGRU + 360-bin decoder) is also
+provided.  It loads ``rmvpe.pt`` best-effort: tensors whose shape does not
+match are skipped instead of failing the whole load.
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+import numpy as np
+
+try:  # torch is only required at model-construction time.
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    _TORCH_AVAILABLE = True
+except Exception:  # pragma: no cover - exercised by the base app/tests.
+    torch = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
+
+    class _StubModule:  # minimal stand-in so class definitions stay valid
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+    class _StubNN:
+        Module = _StubModule
+
+    nn = _StubNN()  # type: ignore[assignment]
+    _TORCH_AVAILABLE = False
+
+_LRELU_SLOPE = 0.1
+
+
+def torch_available() -> bool:
+    """Return ``True`` when PyTorch could be imported."""
+    return bool(_TORCH_AVAILABLE)
+
+
+def _require_torch() -> Any:
+    if not _TORCH_AVAILABLE or torch is None:
+        raise RuntimeError(
+            "PyTorch is required for the RVC engine; install torch in the "
+            "ClipMic AI runtime."
+        )
+    return torch
+
+
+_import_torch = _require_torch
+
+
+# ----------------------------------------------------------------------
+# legacy weight-norm convolutions (weight_g / weight_v checkpoint keys)
+# ----------------------------------------------------------------------
+if _TORCH_AVAILABLE:
+
+    class _WNConv1d(nn.Conv1d):  # type: ignore[misc]
+        """``Conv1d`` exposing legacy ``weight_g``/``weight_v`` parameters."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            weight = self.weight.data
+            g = weight.norm(dim=(1, 2), keepdim=True)
+            del self.weight
+            self.register_parameter("weight", None)
+            self.weight_g = nn.Parameter(g)
+            self.weight_v = nn.Parameter(weight.clone())
+
+        def _wn_weight(self) -> Any:
+            v = self.weight_v
+            return v * (self.weight_g / v.norm(dim=(1, 2), keepdim=True).clamp_min(1e-8))
+
+        def forward(self, x: Any) -> Any:
+            return self._conv_forward(x, self._wn_weight(), self.bias)
+
+    class _WNConvT1d(nn.ConvTranspose1d):  # type: ignore[misc]
+        """``ConvTranspose1d`` exposing legacy ``weight_g``/``weight_v``."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            weight = self.weight.data
+            g = weight.norm(dim=(1, 2), keepdim=True)
+            del self.weight
+            self.register_parameter("weight", None)
+            self.weight_g = nn.Parameter(g)
+            self.weight_v = nn.Parameter(weight.clone())
+
+        def _wn_weight(self) -> Any:
+            v = self.weight_v
+            return v * (self.weight_g / v.norm(dim=(1, 2), keepdim=True).clamp_min(1e-8))
+
+        def forward(self, x: Any) -> Any:
+            return F.conv_transpose1d(
+                x,
+                self._wn_weight(),
+                self.bias,
+                self.stride,
+                self.padding,
+                self.output_padding,
+                self.groups,
+                self.dilation,
+            )
+
+else:  # pragma: no cover
+    _WNConv1d = None  # type: ignore[assignment]
+    _WNConvT1d = None  # type: ignore[assignment]
+
+
+def _wn_conv1d(*args: Any, **kwargs: Any) -> Any:
+    if _WNConv1d is None:
+        raise RuntimeError("PyTorch is required for the RVC engine")
+    return _WNConv1d(*args, **kwargs)
+
+
+def _wn_convt1d(*args: Any, **kwargs: Any) -> Any:
+    if _WNConvT1d is None:
+        raise RuntimeError("PyTorch is required for the RVC engine")
+    return _WNConvT1d(*args, **kwargs)
+
+
+# ----------------------------------------------------------------------
+# text encoder (ContentVec -> hidden states)
+# ----------------------------------------------------------------------
+class LayerNorm(nn.Module):
+    """Channel-last layer norm (``weight``/``bias`` keys match ``.pth``)."""
+
+    def __init__(self, channels: int, eps: float = 1e-5) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(channels))
+        self.bias = nn.Parameter(torch.zeros(channels))
+
+    def forward(self, x: Any) -> Any:
+        return F.layer_norm(
+            x.transpose(1, -1), (x.shape[1],), self.weight, self.bias, self.eps
+        ).transpose(1, -1)
+
+
+class WN(nn.Module):
+    """Gated WaveNet used by the residual coupling flow."""
+
+    def __init__(
+        self,
+        hidden_channels: int,
+        kernel_size: int,
+        dilation_rate: int,
+        n_layers: int,
+        gin_channels: int = 0,
+        p_dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.hidden_channels = hidden_channels
+        self.kernel_size = kernel_size
+        self.dilation_rate = dilation_rate
+        self.n_layers = n_layers
+        self.gin_channels = gin_channels
+        self.drop = nn.Dropout(p_dropout)
+
+        self.in_layers = nn.ModuleList()
+        self.res_skip_layers = nn.ModuleList()
+        if gin_channels != 0:
+            self.cond_layer = _wn_conv1d(gin_channels, 2 * hidden_channels * n_layers, 1)
+
+        for i in range(n_layers):
+            dilation = dilation_rate ** i
+            padding = int((kernel_size * dilation - dilation) / 2)
+            self.in_layers.append(
+                _wn_conv1d(hidden_channels, 2 * hidden_channels, kernel_size,
+                           dilation=dilation, padding=padding)
+            )
+            out_ch = 2 * hidden_channels if i < n_layers - 1 else hidden_channels
+            self.res_skip_layers.append(_wn_conv1d(hidden_channels, out_ch, 1))
+
+    def forward(self, x: Any, x_mask: Any, g: Optional[Any] = None) -> Any:
+        output = torch.zeros_like(x)
+        h = self.hidden_channels
+        g_cond = self.cond_layer(g) if g is not None and self.gin_channels != 0 else None
+        for i in range(self.n_layers):
+            x_in = self.in_layers[i](x)
+            g_l = g_cond[:, i * 2 * h:(i + 1) * 2 * h, :] if g_cond is not None else 0.0
+            acts = torch.tanh(x_in[:, :h] + g_l) * torch.sigmoid(x_in[:, h:] + g_l)
+            acts = self.drop(acts)
+            res_skip = self.res_skip_layers[i](acts)
+            if i < self.n_layers - 1:
+                x = (x + res_skip[:, :h]) * x_mask
+                output = output + res_skip[:, h:]
+            else:
+                output = output + res_skip
+        return output * x_mask
+
+    def remove_weight_norm(self) -> None:
+        return None
+
+
+class FFN(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int, filter_channels: int,
+                 kernel_size: int, p_dropout: float = 0.0) -> None:
+        super().__init__()
+        padding = (kernel_size - 1) // 2
+        self.conv_1 = nn.Conv1d(in_channels, filter_channels, kernel_size, padding=padding)
+        self.conv_2 = nn.Conv1d(filter_channels, out_channels, kernel_size, padding=padding)
+        self.drop = nn.Dropout(p_dropout)
+
+    def forward(self, x: Any, x_mask: Any) -> Any:
+        x = torch.relu(self.conv_1(x * x_mask))
+        x = self.drop(x)
+        return self.conv_2(x * x_mask) * x_mask
+
+
+class MultiHeadAttention(nn.Module):
+    """Self attention with Shaw-style relative position embeddings."""
+
+    def __init__(self, channels: int, out_channels: int, n_heads: int,
+                 p_dropout: float = 0.0, window_size: int = 4,
+                 heads_share: bool = True) -> None:
+        super().__init__()
+        self.channels = channels
+        self.out_channels = out_channels
+        self.n_heads = n_heads
+        self.k_channels = channels // n_heads
+        self.window_size = window_size
+        self.scale = math.sqrt(self.k_channels)
+
+        self.conv_q = nn.Conv1d(channels, channels, 1)
+        self.conv_k = nn.Conv1d(channels, channels, 1)
+        self.conv_v = nn.Conv1d(channels, channels, 1)
+        self.conv_o = nn.Conv1d(out_channels, out_channels, 1)
+        self.drop = nn.Dropout(p_dropout)
+
+        if window_size is not None:
+            n_heads_rel = 1 if heads_share else n_heads
+            std = self.k_channels ** -0.5
+            self.emb_rel_k = nn.Parameter(
+                torch.randn(n_heads_rel, window_size * 2 + 1, self.k_channels) * std
+            )
+            self.emb_rel_v = nn.Parameter(
+                torch.randn(n_heads_rel, window_size * 2 + 1, self.k_channels) * std
+            )
+        for conv in (self.conv_q, self.conv_k, self.conv_v, self.conv_o):
+            nn.init.xavier_uniform_(conv.weight)
+
+    def _rel(self, table: Any, heads: int) -> Any:
+        return table.expand(heads, -1, -1) if table.shape[0] == 1 else table
+
+    def forward(self, x: Any, x_mask: Any) -> Any:
+        b, _, t = x.shape
+        h, kc = self.n_heads, self.k_channels
+        q = (self.conv_q(x) * x_mask).view(b, h, kc, t).transpose(2, 3)
+        k = (self.conv_k(x) * x_mask).view(b, h, kc, t).transpose(2, 3)
+        v = (self.conv_v(x) * x_mask).view(b, h, kc, t).transpose(2, 3)
+
+        scores = torch.matmul(q, k.transpose(2, 3)) / self.scale
+        rel_out = torch.zeros_like(v)
+        if self.window_size is not None:
+            w = self.window_size
+            rel_k = self._rel(self.emb_rel_k, h)
+            rel_v = self._rel(self.emb_rel_v, h)
+            proj = torch.einsum("bhtc,hdc->bhtd", q, rel_k) / self.scale
+            bias = q.new_zeros(b, h, t, t)
+            for di in range(2 * w + 1):
+                d = di - w
+                if d >= 0:
+                    n = t - d
+                    bias[:, :, :n, d:] += proj[:, :, :n, di:di + 1]
+                else:
+                    n = t + d
+                    bias[:, :, -d:, :n] += proj[:, :, -d:, di:di + 1]
+            scores = scores + bias
+
+        scores = scores.masked_fill(x_mask.unsqueeze(1) < 0.5, -1e4)
+        attn = self.drop(F.softmax(scores, dim=-1))
+
+        if self.window_size is not None:
+            w = self.window_size
+            rel_v = self._rel(self.emb_rel_v, h)
+            for di in range(2 * w + 1):
+                d = di - w
+                rv = rel_v[:, di].view(1, h, 1, kc)
+                if d >= 0:
+                    n = t - d
+                    rel_out[:, :, :n, :] += attn[:, :, :n, d:].unsqueeze(-1) * rv
+                else:
+                    n = t + d
+                    rel_out[:, :, -d:, :] += attn[:, :, -d:, :n].unsqueeze(-1) * rv
+
+        out = torch.matmul(attn, v) + rel_out
+        out = out.transpose(2, 3).contiguous().view(b, self.out_channels, t)
+        return self.conv_o(out) * x_mask
+
+
+class Encoder(nn.Module):
+    def __init__(self, hidden_channels: int, filter_channels: int, n_heads: int,
+                 n_layers: int, kernel_size: int = 1, p_dropout: float = 0.0,
+                 window_size: int = 4) -> None:
+        super().__init__()
+        self.drop = nn.Dropout(p_dropout)
+        self.attn_layers = nn.ModuleList()
+        self.norm_layers_1 = nn.ModuleList()
+        self.ffn_layers = nn.ModuleList()
+        self.norm_layers_2 = nn.ModuleList()
+        for _ in range(n_layers):
+            self.attn_layers.append(
+                MultiHeadAttention(hidden_channels, hidden_channels, n_heads,
+                                   p_dropout=p_dropout, window_size=window_size)
+            )
+            self.norm_layers_1.append(LayerNorm(hidden_channels))
+            self.ffn_layers.append(
+                FFN(hidden_channels, hidden_channels, filter_channels, kernel_size,
+                    p_dropout=p_dropout)
+            )
+            self.norm_layers_2.append(LayerNorm(hidden_channels))
+
+    def forward(self, x: Any, x_mask: Any) -> Any:
+        x = x * x_mask
+        for attn, norm1, ffn, norm2 in zip(
+            self.attn_layers, self.norm_layers_1, self.ffn_layers, self.norm_layers_2
+        ):
+            x = norm1(x + self.drop(attn(x, x_mask)))
+            x = norm2(x + self.drop(ffn(x, x_mask)))
+        return x * x_mask
+
+
+class TextEncoder(nn.Module):
+    def __init__(self, out_channels: int, hidden_channels: int, filter_channels: int,
+                 n_heads: int, n_layers: int, kernel_size: int, p_dropout: float,
+                 embedding_dim: int = 768, f0: bool = True) -> None:
+        super().__init__()
+        self.out_channels = out_channels
+        self.hidden_channels = hidden_channels
+        self.emb_phone = nn.Linear(embedding_dim, hidden_channels)
+        self.lrelu = nn.LeakyReLU(_LRELU_SLOPE)
+        self.emb_pitch = nn.Embedding(256, hidden_channels) if f0 else None
+        self.encoder = Encoder(hidden_channels, filter_channels, n_heads, n_layers,
+                               kernel_size, p_dropout)
+        self.proj = nn.Conv1d(hidden_channels, out_channels * 2, 1)
+
+    def forward(self, phone: Any, pitch: Optional[Any], lengths: Any) -> Tuple[Any, Any, Any]:
+        x = self.emb_phone(phone)
+        if self.emb_pitch is not None and pitch is not None:
+            x = x + self.emb_pitch(pitch)
+        x = self.lrelu(x * math.sqrt(self.hidden_channels)).transpose(1, -1)
+        steps = torch.arange(x.size(2), device=x.device).unsqueeze(0)
+        x_mask = (steps < lengths.unsqueeze(1)).unsqueeze(1).to(x.dtype)
+        x = self.encoder(x, x_mask)
+        stats = self.proj(x) * x_mask
+        m_p, logs_p = torch.split(stats, self.out_channels, dim=1)
+        return m_p, logs_p, x_mask
+
+
+# ----------------------------------------------------------------------
+# flow (invertible residual coupling used at inference)
+# ----------------------------------------------------------------------
+class Flip(nn.Module):
+    def forward(self, x: Any, x_mask: Any, g: Optional[Any] = None,
+                reverse: bool = False) -> Any:
+        return x.flip([1])
+
+
+class ResidualCouplingLayer(nn.Module):
+    def __init__(self, channels: int, hidden_channels: int, kernel_size: int,
+                 dilation_rate: int, n_layers: int, p_dropout: float = 0.0,
+                 gin_channels: int = 0, mean_only: bool = False) -> None:
+        super().__init__()
+        assert channels % 2 == 0
+        self.half_channels = channels // 2
+        self.mean_only = mean_only
+        self.pre = nn.Conv1d(self.half_channels, hidden_channels, 1)
+        self.enc = WN(hidden_channels, kernel_size, dilation_rate, n_layers,
+                      gin_channels=gin_channels, p_dropout=p_dropout)
+        self.post = nn.Conv1d(hidden_channels,
+                              self.half_channels * (2 - int(mean_only)), 1)
+        self.post.weight.data.zero_()
+        self.post.bias.data.zero_()
+
+    def forward(self, x: Any, x_mask: Any, g: Optional[Any] = None,
+                reverse: bool = False) -> Any:
+        x0, x1 = torch.split(x, [self.half_channels] * 2, 1)
+        h = self.enc(self.pre(x0) * x_mask, x_mask, g=g)
+        stats = self.post(h) * x_mask
+        if self.mean_only:
+            m = stats
+            logs = torch.zeros_like(m)
+        else:
+            m, logs = torch.split(stats, self.half_channels, dim=1)
+        if not reverse:
+            x1 = m + x1 * torch.exp(logs) * x_mask
+            return torch.cat([x0, x1], 1), torch.sum(logs, [1, 2])
+        return torch.cat([x0, (x1 - m) * torch.exp(-logs) * x_mask], 1)
+
+
+class ResidualCouplingBlock(nn.Module):
+    def __init__(self, channels: int, hidden_channels: int, kernel_size: int,
+                 dilation_rate: int, n_layers: int, n_flows: int = 4,
+                 gin_channels: int = 0, mean_only: bool = True) -> None:
+        super().__init__()
+        self.flows = nn.ModuleList()
+        for _ in range(n_flows):
+            self.flows.append(
+                ResidualCouplingLayer(channels, hidden_channels, kernel_size,
+                                      dilation_rate, n_layers,
+                                      gin_channels=gin_channels, mean_only=mean_only)
+            )
+            self.flows.append(Flip())
+
+    def forward(self, x: Any, x_mask: Any, g: Optional[Any] = None,
+                reverse: bool = False) -> Any:
+        if not reverse:
+            for flow in self.flows:
+                x, _ = flow(x, x_mask, g=g, reverse=False)
+            return x
+        for flow in reversed(self.flows):
+            x = flow(x, x_mask, g=g, reverse=True)
+        return x
+
+    def remove_weight_norm(self) -> None:
+        for flow in self.flows:
+            if hasattr(flow, "enc"):
+                flow.enc.remove_weight_norm()
+
+
+# ----------------------------------------------------------------------
+# NSF source + HiFi-GAN generator
+# ----------------------------------------------------------------------
+class SineGen(nn.Module):
+    """Harmonic sine excitation, optionally upsampled by the decoder rate."""
+
+    def __init__(self, samp_rate: int, harmonic_num: int = 0, sine_amp: float = 0.1,
+                 noise_std: float = 0.003, voiced_threshold: float = 0.0) -> None:
+        super().__init__()
+        self.samp_rate = int(samp_rate)
+        self.sine_amp = sine_amp
+        self.noise_std = noise_std
+        self.harmonic_num = harmonic_num
+        self.dim = harmonic_num + 1
+        self.voiced_threshold = voiced_threshold
+
+    def forward(self, f0: Any, upp: int = 1) -> Tuple[Any, Any, Any]:
+        with torch.no_grad():
+            f0 = f0.float()[:, None]
+            if upp and int(upp) > 1:
+                f0 = F.interpolate(f0, scale_factor=int(upp), mode="nearest")
+            f0 = f0[:, 0]
+            uv = (f0 > self.voiced_threshold).to(f0.dtype)
+            noise = torch.randn_like(f0) * uv * self.noise_std
+            phase = 2.0 * math.pi * torch.cumsum(f0 / self.samp_rate, dim=1)
+            waves = []
+            for i in range(self.dim):
+                waves.append(torch.sin(phase * (i + 1)) * (self.sine_amp / (i + 1)))
+            sine = torch.stack(waves, dim=-1) * uv.unsqueeze(-1)
+            dtype = self.l_linear.weight.dtype if hasattr(self, "l_linear") else sine.dtype
+        return sine.to(dtype), uv.to(dtype), noise.to(dtype)
+
+
+class SourceModuleHnNSF(nn.Module):
+    def __init__(self, sampling_rate: int, harmonic_num: int = 0, sine_amp: float = 0.1,
+                 add_noise_std: float = 0.003, voiced_threshold: float = 0.0) -> None:
+        super().__init__()
+        self.l_sin_gen = SineGen(sampling_rate, harmonic_num, sine_amp,
+                                 add_noise_std, voiced_threshold)
+        self.l_linear = nn.Linear(harmonic_num + 1, 1)
+        self.l_tanh = nn.Tanh()
+
+    def forward(self, x: Any, upp: int = 1) -> Tuple[Any, Any, Any]:
+        sine_wavs, uv, _ = self.l_sin_gen(x, upp)
+        sine_wavs = sine_wavs.to(self.l_linear.weight.dtype)
+        uv = uv.to(self.l_linear.weight.dtype)
+        return self.l_tanh(self.l_linear(sine_wavs)), uv, None
+
+
+class ResBlock1(nn.Module):
+    def __init__(self, channels: int, kernel_size: int = 3,
+                 dilation: Tuple[int, ...] = (1, 3, 5)) -> None:
+        super().__init__()
+        self.convs1 = nn.ModuleList()
+        self.convs2 = nn.ModuleList()
+        for d in dilation:
+            self.convs1.append(_wn_conv1d(channels, channels, kernel_size, 1,
+                                          dilation=d, padding=(kernel_size * d - d) // 2))
+            self.convs2.append(_wn_conv1d(channels, channels, kernel_size, 1,
+                                          dilation=1, padding=(kernel_size - 1) // 2))
+
+    def forward(self, x: Any) -> Any:
+        for c1, c2 in zip(self.convs1, self.convs2):
+            xt = F.leaky_relu(x, _LRELU_SLOPE)
+            xt = c2(F.leaky_relu(c1(xt), _LRELU_SLOPE))
+            x = xt + x
+        return x
+
+    def remove_weight_norm(self) -> None:
+        return None
+
+
+class ResBlock2(nn.Module):
+    def __init__(self, channels: int, kernel_size: int = 3,
+                 dilation: Tuple[int, ...] = (1, 3)) -> None:
+        super().__init__()
+        self.convs = nn.ModuleList()
+        for d in dilation:
+            self.convs.append(_wn_conv1d(channels, channels, kernel_size, 1,
+                                         dilation=d, padding=(kernel_size * d - d) // 2))
+
+    def forward(self, x: Any) -> Any:
+        for conv in self.convs:
+            x = conv(F.leaky_relu(x, _LRELU_SLOPE)) + x
+        return x
+
+    def remove_weight_norm(self) -> None:
+        return None
+
+
+def _resblock(name: str) -> Any:
+    return ResBlock1 if str(name) == "1" else ResBlock2
+
+
+class Generator(nn.Module):
+    """Plain HiFi-GAN generator (RVC f0-free models)."""
+
+    def __init__(self, initial_channel: int, resblock: str,
+                 resblock_kernel_sizes: Any, resblock_dilation_sizes: Any,
+                 upsample_rates: Any, upsample_initial_channel: int,
+                 upsample_kernel_sizes: Any, gin_channels: int = 0) -> None:
+        super().__init__()
+        block = _resblock(resblock)
+        self.num_kernels = len(resblock_kernel_sizes)
+        self.num_upsamples = len(upsample_rates)
+        self.conv_pre = nn.Conv1d(initial_channel, upsample_initial_channel, 7, 1, padding=3)
+        self.ups = nn.ModuleList()
+        for i, (u, k) in enumerate(zip(upsample_rates, upsample_kernel_sizes)):
+            self.ups.append(
+                _wn_convt1d(upsample_initial_channel // (2 ** i),
+                            upsample_initial_channel // (2 ** (i + 1)),
+                            k, u, padding=(k - u) // 2)
+            )
+        self.resblocks = nn.ModuleList()
+        for i in range(len(self.ups)):
+            ch = upsample_initial_channel // (2 ** (i + 1))
+            for k, d in zip(resblock_kernel_sizes, resblock_dilation_sizes):
+                self.resblocks.append(block(ch, k, d))
+        self.conv_post = _wn_conv1d(ch, 1, 7, 1, padding=3)
+
+    def forward(self, x: Any, g: Optional[Any] = None) -> Any:
+        x = self.conv_pre(x)
+        for i in range(self.num_upsamples):
+            x = F.leaky_relu(x, _LRELU_SLOPE)
+            x = self.ups[i](x)
+            xs = None
+            for j in range(self.num_kernels):
+                part = self.resblocks[i * self.num_kernels + j](x)
+                xs = part if xs is None else xs + part
+            x = xs / self.num_kernels
+        x = self.conv_post(F.leaky_relu(x, _LRELU_SLOPE))
+        return torch.tanh(x)
+
+    def remove_weight_norm(self) -> None:
+        return None
+
+
+class GeneratorNSF(Generator):
+    """HiFi-GAN generator with the NSF harmonic source injected per block."""
+
+    def __init__(self, initial_channel: int, resblock: str,
+                 resblock_kernel_sizes: Any, resblock_dilation_sizes: Any,
+                 upsample_rates: Any, upsample_initial_channel: int,
+                 upsample_kernel_sizes: Any, gin_channels: int = 0,
+                 sr: int = 40000, is_half: bool = False) -> None:
+        super().__init__(initial_channel, resblock, resblock_kernel_sizes,
+                         resblock_dilation_sizes, upsample_rates,
+                         upsample_initial_channel, upsample_kernel_sizes,
+                         gin_channels=gin_channels)
+        self.upp = int(np.prod(upsample_rates))
+        self.m_source = SourceModuleHnNSF(sampling_rate=sr, harmonic_num=0,
+                                          sine_amp=0.1, add_noise_std=0.003)
+        self.noise_convs = nn.ModuleList()
+        for i in range(len(upsample_rates)):
+            ch = upsample_initial_channel // (2 ** (i + 1))
+            if i + 1 < len(upsample_rates):
+                stride = int(np.prod(upsample_rates[i + 1:]))
+                self.noise_convs.append(nn.Conv1d(1, ch, stride * 2, stride=stride,
+                                                  padding=stride // 2))
+            else:
+                self.noise_convs.append(nn.Conv1d(1, ch, 1))
+
+    def forward(self, x: Any, f0: Any, g: Optional[Any] = None) -> Any:
+        har_source, _, _ = self.m_source(f0, self.upp)
+        har_source = har_source.unsqueeze(1)
+        target = x.shape[-1] * self.upp
+        if har_source.shape[-1] < target:
+            har_source = F.pad(har_source, (0, target - har_source.shape[-1]))
+        else:
+            har_source = har_source[..., :target]
+
+        x = self.conv_pre(x)
+        for i in range(self.num_upsamples):
+            x = F.leaky_relu(x, _LRELU_SLOPE)
+            x = self.ups[i](x)
+            x = x + self.noise_convs[i](har_source)
+            xs = None
+            for j in range(self.num_kernels):
+                part = self.resblocks[i * self.num_kernels + j](x)
+                xs = part if xs is None else xs + part
+            x = xs / self.num_kernels
+        x = self.conv_post(F.leaky_relu(x, _LRELU_SLOPE))
+        return torch.tanh(x)
+
+
+# ----------------------------------------------------------------------
+# full RVC synthesizers
+# ----------------------------------------------------------------------
+class SynthesizerTrnMs768NSFsid(nn.Module):
+    """RVC v2 generator (768-dim ContentVec, pitch conditioned, NSF)."""
+
+    def __init__(self, spec_channels: int, segment_size: int, inter_channels: int,
+                 hidden_channels: int, filter_channels: int, n_heads: int,
+                 n_layers: int, kernel_size: int, p_dropout: float, resblock: str,
+                 resblock_kernel_sizes: Any, resblock_dilation_sizes: Any,
+                 upsample_rates: Any, upsample_initial_channel: int,
+                 upsample_kernel_sizes: Any, spk_embed_dim: int,
+                 gin_channels: int, sr: int, in_channels: int = 768,
+                 **kwargs: Any) -> None:
+        super().__init__()
+        _require_torch()
+        self.sr = int(sr)
+        self.use_f0 = True
+        self.in_channels = int(in_channels)
+        self.enc_p = TextEncoder(
+            inter_channels, hidden_channels, filter_channels, n_heads, n_layers,
+            kernel_size, p_dropout, embedding_dim=self.in_channels, f0=True,
+        )
+        self.dec = GeneratorNSF(
+            inter_channels, resblock, resblock_kernel_sizes, resblock_dilation_sizes,
+            upsample_rates, upsample_initial_channel, upsample_kernel_sizes,
+            gin_channels=gin_channels, sr=self.sr,
+            is_half=bool(kwargs.get("is_half", False)),
+        )
+        self.flow = ResidualCouplingBlock(
+            inter_channels, hidden_channels, 5, 1, 3, gin_channels=gin_channels,
+            mean_only=bool(kwargs.get("mean_only", True)),
+        )
+        self.emb_g = nn.Embedding(spk_embed_dim, gin_channels)
+
+    def infer(self, phone: Any, phone_lengths: Any, pitch: Any, nsff0: Any,
+              sid: Any, rate: Optional[Any] = None) -> Tuple[Any, Any, Any]:
+        g = self.emb_g(sid).unsqueeze(-1)
+        m_p, logs_p, x_mask = self.enc_p(phone, pitch, phone_lengths)
+        z_p = (m_p + torch.exp(logs_p) * torch.randn_like(m_p) * 0.66666) * x_mask
+        z = self.flow(z_p, x_mask, g=g, reverse=True)
+        audio = self.dec(z * x_mask, nsff0, g=g)
+        return audio, x_mask, (z, z_p, m_p, logs_p)
+
+    def remove_weight_norm(self) -> None:
+        self.dec.remove_weight_norm()
+        self.flow.remove_weight_norm()
+
+
+class SynthesizerTrnMs768NSFsid_nono(nn.Module):
+    """RVC v2 generator without pitch conditioning (plain HiFi-GAN decoder)."""
+
+    def __init__(self, spec_channels: int, segment_size: int, inter_channels: int,
+                 hidden_channels: int, filter_channels: int, n_heads: int,
+                 n_layers: int, kernel_size: int, p_dropout: float, resblock: str,
+                 resblock_kernel_sizes: Any, resblock_dilation_sizes: Any,
+                 upsample_rates: Any, upsample_initial_channel: int,
+                 upsample_kernel_sizes: Any, spk_embed_dim: int,
+                 gin_channels: int, sr: int, in_channels: int = 768,
+                 **kwargs: Any) -> None:
+        super().__init__()
+        _require_torch()
+        self.sr = int(sr)
+        self.use_f0 = False
+        self.in_channels = int(in_channels)
+        self.enc_p = TextEncoder(
+            inter_channels, hidden_channels, filter_channels, n_heads, n_layers,
+            kernel_size, p_dropout, embedding_dim=self.in_channels, f0=False,
+        )
+        self.dec = Generator(
+            inter_channels, resblock, resblock_kernel_sizes, resblock_dilation_sizes,
+            upsample_rates, upsample_initial_channel, upsample_kernel_sizes,
+            gin_channels=gin_channels,
+        )
+        self.flow = ResidualCouplingBlock(
+            inter_channels, hidden_channels, 5, 1, 3, gin_channels=gin_channels,
+            mean_only=bool(kwargs.get("mean_only", True)),
+        )
+        self.emb_g = nn.Embedding(spk_embed_dim, gin_channels)
+
+    def infer(self, phone: Any, phone_lengths: Any, sid: Any,
+              rate: Optional[Any] = None) -> Tuple[Any, Any, Any]:
+        g = self.emb_g(sid).unsqueeze(-1)
+        m_p, logs_p, x_mask = self.enc_p(phone, None, phone_lengths)
+        z_p = (m_p + torch.exp(logs_p) * torch.randn_like(m_p) * 0.66666) * x_mask
+        z = self.flow(z_p, x_mask, g=g, reverse=True)
+        audio = self.dec(z * x_mask, g=g)
+        return audio, x_mask, (z, z_p, m_p, logs_p)
+
+    def remove_weight_norm(self) -> None:
+        self.dec.remove_weight_norm()
+        self.flow.remove_weight_norm()
+
+
+def build_synthesizer(sr: int = 40000, f0: bool = True, in_channels: int = 768,
+                      **overrides: Any) -> Any:
+    """Build an RVC v2 generator with sane per-rate defaults."""
+    sr = int(sr or 40000)
+    cfg: Dict[str, Any] = dict(
+        spec_channels=1024, segment_size=32, inter_channels=192,
+        hidden_channels=192, filter_channels=768, n_heads=2, n_layers=6,
+        kernel_size=3, p_dropout=0.0, resblock="1",
+        resblock_kernel_sizes=[3, 7, 11],
+        resblock_dilation_sizes=[[1, 3, 5], [1, 3, 5], [1, 3, 5]],
+        upsample_rates=[10, 10, 2, 2], upsample_initial_channel=512,
+        upsample_kernel_sizes=[16, 16, 4, 4], spk_embed_dim=109,
+        gin_channels=256, sr=sr, in_channels=int(in_channels),
+    )
+    if sr >= 48000:
+        cfg.update(upsample_rates=[12, 10, 2, 2], upsample_kernel_sizes=[24, 20, 4, 4])
+    elif sr <= 32000:
+        cfg.update(upsample_rates=[8, 8, 2, 2], upsample_kernel_sizes=[16, 16, 4, 4])
+    for key, value in overrides.items():
+        if value is not None and key in cfg:
+            cfg[key] = value
+    cls = SynthesizerTrnMs768NSFsid if f0 else SynthesizerTrnMs768NSFsid_nono
+    return cls(**cfg)
+
+
+def load_matching_state_dict(model: Any, state_dict: Any) -> Tuple[int, int]:
+    """Load every tensor whose key/shape matches, skipping the rest.
+
+    Returns ``(loaded, skipped)`` counts so callers can log a partial load
+    (community checkpoints contain training-only branches such as ``enc_q``).
+    """
+    if not isinstance(state_dict, dict):
+        raise TypeError("state_dict must be a mapping")
+    own = model.state_dict()
+    matched: Dict[str, Any] = {}
+    skipped = 0
+    for key, value in state_dict.items():
+        name = key[7:] if key.startswith("module.") else key
+        target = own.get(name)
+        try:
+            same = target is not None and tuple(target.shape) == tuple(value.shape)
+        except Exception:
+            same = False
+        if same:
+            matched[name] = value
+        else:
+            skipped += 1
+    model.load_state_dict(matched, strict=False)
+    return len(matched), skipped
+
+
+# ----------------------------------------------------------------------
+# RMVPE pitch extractor (compact DeepUNet + BiGRU + 360-bin decoder)
+# ----------------------------------------------------------------------
+class _ConvBlockRes(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int) -> None:
+        super().__init__()
+        self.conv = nn.Sequential(
+            nn.Conv2d(in_channels, out_channels, 3, padding=1, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(out_channels, out_channels, 3, padding=1, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True),
+        )
+        self.shortcut = (
+            nn.Conv2d(in_channels, out_channels, 1) if in_channels != out_channels else None
+        )
+
+    def forward(self, x: Any) -> Any:
+        out = self.conv(x)
+        return out + (self.shortcut(x) if self.shortcut is not None else x)
+
+
+class _ResEncoderBlock(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int, n_blocks: int = 4) -> None:
+        super().__init__()
+        blocks = [_ConvBlockRes(in_channels, out_channels)]
+        blocks += [_ConvBlockRes(out_channels, out_channels) for _ in range(n_blocks - 1)]
+        self.conv = nn.Sequential(*blocks)
+        self.pool = nn.AvgPool2d(kernel_size=(2, 2))
+
+    def forward(self, x: Any) -> Tuple[Any, Any]:
+        x = self.conv(x)
+        return x, self.pool(x)
+
+
+class _DeepUnet(nn.Module):
+    """5-level U-Net operating on ``[b, 1, 128, T]`` log-mel patches."""
+
+    def __init__(self, in_channels: int = 1, base_channels: int = 16,
+                 levels: int = 5, inter_layers: int = 4) -> None:
+        super().__init__()
+        channels = [base_channels * (2 ** i) for i in range(levels)]
+        self.conv_block_1 = _ConvBlockRes(in_channels, channels[0])
+        self.en_layers = nn.ModuleList()
+        self.de_layers = nn.ModuleList()
+        prev = channels[0]
+        for i, ch in enumerate(channels):
+            self.en_layers.append(_ResEncoderBlock(prev, ch))
+            prev = ch
+        self.inter_layer = nn.Sequential(
+            *[_ConvBlockRes(prev, prev) for _ in range(max(1, inter_layers))]
+        )
+        for i in range(levels - 1, -1, -1):
+            skip_ch = channels[i]
+            self.de_layers.append(
+                nn.Sequential(
+                    nn.ConvTranspose2d(prev, skip_ch, (2, 2), stride=(2, 2)),
+                    _ConvBlockRes(skip_ch * 2, skip_ch),
+                )
+            )
+            prev = skip_ch
+
+    def forward(self, x: Any) -> Any:
+        x = self.conv_block_1(x)
+        skips = []
+        for enc in self.en_layers:
+            out, x = enc(x)
+            skips.append(out)
+        x = self.inter_layer(x)
+        for i, dec in enumerate(self.de_layers):
+            skip = skips[-1 - i]
+            if x.shape[-2:] != skip.shape[-2:]:
+                x = F.interpolate(x, size=skip.shape[-2:], mode="nearest")
+            x = dec(torch.cat([x, skip], dim=1))
+        return x
+
+
+class _BiGRU(nn.Module):
+    def __init__(self, in_dim: int, hidden: int, n_layers: int) -> None:
+        super().__init__()
+        self.gru = nn.GRU(in_dim, hidden, num_layers=max(1, n_layers),
+                          batch_first=True, bidirectional=True)
+
+    def forward(self, x: Any) -> Any:
+        return self.gru(x)[0]
+
+
+class _RmvpeModel(nn.Module):
+    """Salience model: mel -> ``[b, T, 360]`` pitch-bin logits."""
+
+    def __init__(self, n_mels: int = 128, n_classes: int = 360,
+                 n_gru: int = 1, inter_layers: int = 4) -> None:
+        super().__init__()
+        self.unet = _DeepUnet(1, 16, 5, inter_layers)
+        self.cnn = nn.Conv2d(16, 3, (3, 3), padding=(1, 1))
+        self.fc = nn.Sequential(
+            _BiGRU(3 * n_mels, 256, n_gru),
+            nn.Linear(512, n_classes),
+            nn.Dropout(0.25),
+            nn.Sigmoid(),
+        )
+
+    def forward(self, mel: Any) -> Any:
+        x = self.cnn(self.unet(mel))
+        x = x.permute(0, 3, 1, 2).flatten(2)
+        return self.fc(x)
+
+
+def _hz_to_mel(freq: Any) -> Any:
+    return 2595.0 * np.log10(1.0 + np.asarray(freq, dtype=np.float64) / 700.0)
+
+
+def _mel_to_hz(mel: Any) -> Any:
+    return 700.0 * (10.0 ** (np.asarray(mel, dtype=np.float64) / 2595.0) - 1.0)
+
+
+def _mel_filterbank(sr: int = 16000, n_fft: int = 1024, n_mels: int = 128,
+                    fmin: float = 30.0, fmax: float = 8000.0) -> np.ndarray:
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    hz = _mel_to_hz(np.linspace(_hz_to_mel(fmin), _hz_to_mel(fmax), n_mels + 2))
+    bank = np.zeros((n_mels, freqs.size), dtype=np.float32)
+    for i in range(n_mels):
+        lo, ctr, hi = hz[i], hz[i + 1], hz[i + 2]
+        up = (freqs - lo) / max(ctr - lo, 1e-9)
+        down = (hi - freqs) / max(hi - ctr, 1e-9)
+        bank[i] = np.maximum(0.0, np.minimum(up, down))
+    return bank
+
+
+def _decode_cents(salience: np.ndarray, thred: float = 0.03) -> np.ndarray:
+    """Local-average decoding of the 360-bin salience map into cents."""
+    frames = int(salience.shape[0])
+    out = np.zeros(frames, dtype=np.float32)
+    if frames == 0:
+        return out
+    padded = np.pad(salience.astype(np.float32), ((0, 0), (4, 4)))
+    center = np.argmax(salience, axis=1).astype(np.int64) + 4
+    offsets = np.arange(-4, 5)
+    idx = center[:, None] + offsets[None, :]
+    window = np.take_along_axis(padded, idx, axis=1)
+    cents = 20.0 * np.arange(-4, 364, dtype=np.float64) + 1997.3794084376191
+    mapping = cents[idx]
+    weight = window.sum(axis=1)
+    valid = (weight > 1e-6) & (window.max(axis=1) > thred)
+    out[valid] = (window[valid] * mapping[valid]).sum(axis=1) / weight[valid]
+    return out
+
+
+class RMVPEPitchExtractor:
+    """RMVPE f0 estimator returning 10 ms frames (Hz) from 16 kHz audio."""
+
+    def __init__(self, model_path: Any, device: str = "cuda", is_half: bool = False,
+                 hop_length: int = 160, n_mels: int = 128) -> None:
+        torch_ = _require_torch()
+        self._torch = torch_
+        self.model_path = Path(model_path)
+        self.device = "cuda" if str(device).startswith("cuda") and torch_.cuda.is_available() else "cpu"
+        self.hop_length = int(hop_length)
+        self.n_mels = int(n_mels)
+        self.model = _RmvpeModel(n_mels=self.n_mels)
+        self.loaded_keys = 0
+        self.skipped_keys = 0
+        if self.model_path.is_file():
+            state = torch_.load(str(self.model_path), map_location="cpu")
+            if isinstance(state, dict):
+                for key in ("model", "state_dict", "weight", "net_g"):
+                    if isinstance(state.get(key), dict):
+                        state = state[key]
+                        break
+            self.loaded_keys, self.skipped_keys = load_matching_state_dict(self.model, state)
+        self.model.eval().to(self.device)
+        if is_half and self.device == "cuda":
+            self.model.half()
+        self._half = is_half and self.device == "cuda"
+        self._mel_basis = torch_.from_numpy(_mel_filterbank(n_mels=self.n_mels)).float().to(self.device)
+
+    def _mel(self, audio16: np.ndarray) -> Any:
+        torch_ = self._torch
+        wav = torch_.from_numpy(np.ascontiguousarray(audio16, dtype=np.float32))
+        window = torch_.hann_window(1024, device=wav.device)
+        spec = torch_.stft(wav, n_fft=1024, hop_length=self.hop_length, win_length=1024,
+                           window=window, center=True, pad_mode="reflect",
+                           return_complex=False)
+        power = spec.pow(2).sum(dim=-1)
+        mel = torch_.matmul(self._mel_basis, power).clamp_min(1e-5).log()
+        return mel.unsqueeze(0).unsqueeze(0)
+
+    def infer(self, audio16: np.ndarray) -> np.ndarray:
+        """Return f0 in Hz, one value per 10 ms frame."""
+        wav = np.ascontiguousarray(np.asarray(audio16, dtype=np.float32).reshape(-1))
+        if wav.size < 1024:
+            wav = np.pad(wav, (0, 1024 - wav.size))
+        with self._torch.inference_mode():
+            mel = self._mel(wav)
+            frames = int(mel.shape[-1])
+            pad = (-frames) % 32
+            if pad:
+                mel = F.pad(mel, (0, pad))
+            if self._half:
+                mel = mel.half()
+            logits = self.model(mel)
+        salience = logits[0, :frames].float().cpu().numpy()
+        cents = _decode_cents(salience)
+        f0 = 10.0 * np.power(2.0, cents.astype(np.float64) / 1200.0)
+        f0[cents <= 0.0] = 0.0
+        return f0.astype(np.float32)

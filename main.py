@@ -286,6 +286,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         fast_hk = str(cfg.get("fast_clip_hotkey", "") or "").strip()
         if fast_hk:
             bindings["__fast_clip__"] = (fast_hk, lambda: win.fast_clip_requested.emit())
+        ai_hk = str(cfg.get("ai_voice_hotkey", "") or "").strip()
+        if ai_hk:
+            bindings["__ai_voice_toggle__"] = (
+                ai_hk,
+                lambda: win.live_voice_toggle_requested.emit(),
+            )
         for c in clip_list:
             if c.hotkey.strip():
                 cid = c.id

@@ -78,6 +78,7 @@ INSTALL_DIR = DATA_DIR
 INSTALL_DLL = INSTALL_DIR / "clipmic_apo.dll"
 RING_PATH = DATA_DIR / "ring.bin"
 RENDER_RING_PATH = DATA_DIR / "render_ring.bin"
+MIC_TAP_RING_PATH = DATA_DIR / "mic_tap_ring.bin"
 LOCAL_DLL = Path(__file__).resolve().parent / "clipmic_apo.dll"
 
 RING_MAGIC = 0x434D5043  # "CPMC"
@@ -95,6 +96,13 @@ RENDER_SLOT_BYTES = RENDER_SLOT_FRAMES * 2 * 2
 RENDER_HEADER_BYTES = 4096
 RENDER_TOTAL_BYTES = RENDER_HEADER_BYTES + RENDER_SLOTS * RENDER_SLOT_BYTES
 RENDER_HEADER_FMT = "<IIIIIIQ"
+
+MIC_TAP_MAGIC = 0x434D4D54  # "CMMT"
+MIC_TAP_VERSION = 1
+MIC_TAP_CAPACITY = 65536
+MIC_TAP_HEADER_BYTES = 4096
+MIC_TAP_TOTAL_BYTES = MIC_TAP_HEADER_BYTES + MIC_TAP_CAPACITY * 4
+MIC_TAP_HEADER_FMT = "<IIIIQQQiIIIQ"
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
@@ -437,6 +445,15 @@ def get_status(endpoint_guid: Optional[str] = None) -> dict:
         for p in DATA_DIR.glob("backup_*.json"):
             file_backups.append(p.stem.removeprefix("backup_"))
 
+    dry_tap_ready = False
+    try:
+        dry_tap_ready = bool(
+            MIC_TAP_RING_PATH.is_file() and MIC_TAP_RING_PATH.stat().st_size == MIC_TAP_TOTAL_BYTES
+        )
+    except OSError:
+        dry_tap_ready = False
+    src_dll = find_source_dll()
+
     return {
         "dll_built": dll_built,
         "dll_installed": dll_installed,
@@ -446,6 +463,10 @@ def get_status(endpoint_guid: Optional[str] = None) -> dict:
         "enhancements_disabled": enhancements_disabled,
         "slot": slot_used,
         "has_backup": bool(installed_endpoints or file_backups),
+        "dry_tap_ready": bool(dll_installed and com_ok and active_on_target and dry_tap_ready),
+        "needs_update": bool(
+            dll_installed and src_dll is not None and not _is_install_up_to_date(src_dll)
+        ),
     }
 
 
@@ -647,6 +668,7 @@ def _is_install_up_to_date(src_dll: Path) -> bool:
         not DATA_DIR.is_dir()
         or not RING_PATH.is_file()
         or not RENDER_RING_PATH.is_file()
+        or not MIC_TAP_RING_PATH.is_file()
         or not INSTALL_DLL.is_file()
     ):
         return False
@@ -654,6 +676,8 @@ def _is_install_up_to_date(src_dll: Path) -> bool:
         if RING_PATH.stat().st_size != expected_ring_bytes:
             return False
         if RENDER_RING_PATH.stat().st_size != RENDER_TOTAL_BYTES:
+            return False
+        if MIC_TAP_RING_PATH.stat().st_size != MIC_TAP_TOTAL_BYTES:
             return False
         return _sha256_file(src_dll) == _sha256_file(INSTALL_DLL)
     except OSError:
@@ -753,6 +777,23 @@ def _ensure_data_dir_and_ring() -> None:
         _write_mapped_file_with_retry(RENDER_RING_PATH, bytes(rbuf))
     _run_hidden([
         "icacls", str(RENDER_RING_PATH),
+        "/inheritance:r",
+        "/grant", "*S-1-5-18:F",
+        "/grant", "*S-1-5-32-544:F",
+        "/grant", "*S-1-5-19:M",
+        "/grant", "*S-1-5-33:M",
+        "/grant", "*S-1-5-11:M",
+    ])
+    tbuf = bytearray(MIC_TAP_TOTAL_BYTES)
+    struct.pack_into(
+        MIC_TAP_HEADER_FMT, tbuf, 0,
+        MIC_TAP_MAGIC, MIC_TAP_VERSION, MIC_TAP_CAPACITY, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    )
+    if not MIC_TAP_RING_PATH.exists() or MIC_TAP_RING_PATH.stat().st_size != MIC_TAP_TOTAL_BYTES:
+        _write_mapped_file_with_retry(MIC_TAP_RING_PATH, bytes(tbuf))
+    _run_hidden([
+        "icacls", str(MIC_TAP_RING_PATH),
         "/inheritance:r",
         "/grant", "*S-1-5-18:F",
         "/grant", "*S-1-5-32-544:F",

@@ -438,6 +438,19 @@ class TestPackagingAndI18nReadiness(unittest.TestCase):
         )
         self.assertIn("LICENSE", spec_text)
         self.assertIn("THIRD_PARTY_NOTICES.txt", spec_text)
+        self.assertIn(
+            "('ai_worker', 'ai_worker')",
+            spec_text,
+            "ClipMic.spec must bundle the ai_worker package so the Live AI Voice worker "
+            "can be spawned from the frozen app",
+        )
+        for excluded in ("torch", "onnxruntime", "transformers", "faiss", "torchfcpe"):
+            self.assertIn(
+                f"'{excluded}'",
+                spec_text,
+                f"ClipMic.spec must explicitly exclude '{excluded}' so PyInstaller never "
+                "bloats ClipMic.exe with the AI runtime (it lives in the separate AI venv)",
+            )
 
     def test_native_dlls_exist_and_load(self) -> None:
         self.assertTrue((ROOT / "native" / "directmic" / "clipmic_apo.dll").is_file())
@@ -445,13 +458,29 @@ class TestPackagingAndI18nReadiness(unittest.TestCase):
         self.assertTrue((ROOT / "clipmic.ico").is_file())
 
     def test_i18n_complete_and_matching(self) -> None:
+        import string
+
         en_keys = set(i18n.TRANSLATIONS["en"].keys())
         ar_keys = set(i18n.TRANSLATIONS["ar"].keys())
         self.assertEqual(en_keys, ar_keys)
-        for pyf in ("main.py", "ui.py"):
+        for pyf in ("main.py", "ui.py", "voice_changer_ui.py"):
             src = (ROOT / pyf).read_text(encoding="utf-8")
             for m in re.finditer(r'\bt\(\s*["\']([^"\']+)["\']', src):
                 self.assertIn(m.group(1), en_keys, f"Missing i18n key {m.group(1)} used in {pyf}")
+
+        def _placeholders(text: str) -> set[str]:
+            return {
+                field_name
+                for _literal, field_name, _spec, _conv in string.Formatter().parse(text)
+                if field_name
+            }
+
+        for key in sorted(en_keys):
+            self.assertEqual(
+                _placeholders(i18n.TRANSLATIONS["en"][key]),
+                _placeholders(i18n.TRANSLATIONS["ar"][key]),
+                f"EN/AR format placeholders differ for i18n key {key!r}",
+            )
 
 
 class TestFastClipCore(unittest.TestCase):

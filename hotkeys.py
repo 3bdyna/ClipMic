@@ -40,9 +40,24 @@ DEFAULT_CONFIG = {
     "buffer_seconds": DEFAULT_BUFFER_SECONDS,
     "bg_mute_percent": 0,
     "language": "en",
+    "ai_voice_hotkey": "F7",
+    "ai_voice_mode": "rvc",
+    "ai_voice_preset": "auto",
+    "ai_voice_pitch": 0,
+    "ai_voice_vad_threshold": 0.45,
+    "ai_voice_index_rate": 0.5,
+    "ai_voice_f0_method": "fcpe",
+    "ai_voice_diffusion_steps": 6,
+    "ai_voice_monitor": False,
+    "ai_voice_monitor_volume": 0.85,
+    "ai_voice_selected_rvc": "",
+    "ai_voice_selected_clone": "",
 }
 
 VALID_LANGUAGES = ("en", "ar")
+VALID_AI_VOICE_MODES = ("rvc", "clone")
+VALID_AI_VOICE_PRESETS = ("auto", "low_vram", "balanced", "high")
+VALID_AI_F0_METHODS = ("fcpe", "rmvpe")
 
 
 def normalize_language(value: object) -> str:
@@ -79,6 +94,93 @@ def clamp_bg_mute_percent(val: object) -> int:
     except (TypeError, ValueError):
         return 0
     return max(0, min(99, pct))
+
+
+def normalize_ai_voice_mode(val: object) -> str:
+    """Return a valid AI voice mode ('rvc' or 'clone'), defaulting to 'rvc'."""
+    if isinstance(val, str):
+        mode = val.strip().lower()
+        if mode in VALID_AI_VOICE_MODES:
+            return mode
+    return "rvc"
+
+
+def normalize_ai_voice_preset(val: object) -> str:
+    """Return a valid AI quality preset, defaulting to 'auto'."""
+    if isinstance(val, str):
+        preset = val.strip().lower()
+        if preset in VALID_AI_VOICE_PRESETS:
+            return preset
+    return "auto"
+
+
+def normalize_ai_f0_method(val: object) -> str:
+    """Return a valid F0 pitch extraction method ('fcpe' or 'rmvpe'), defaulting to 'fcpe'."""
+    if isinstance(val, str):
+        method = val.strip().lower()
+        if method in VALID_AI_F0_METHODS:
+            return method
+    return "fcpe"
+
+
+def clamp_ai_pitch(val: object) -> int:
+    """Validate and clamp AI voice pitch shift to [-12, +12] semitones."""
+    try:
+        semitones = int(round(float(val)))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+    return max(-12, min(12, semitones))
+
+
+def clamp_ai_vad_threshold(val: object) -> float:
+    """Validate and clamp AI voice VAD threshold to [0.1, 0.9]."""
+    try:
+        threshold = float(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.45
+    return max(0.1, min(0.9, threshold))
+
+
+def clamp_ai_index_rate(val: object) -> float:
+    """Validate and clamp AI voice index blend rate to [0.0, 1.0]."""
+    try:
+        rate = float(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.5
+    return max(0.0, min(1.0, rate))
+
+
+def clamp_ai_diffusion_steps(val: object) -> int:
+    """Validate and clamp AI voice diffusion steps to [4, 12]."""
+    try:
+        steps = int(round(float(val)))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 6
+    return max(4, min(12, steps))
+
+
+def _normalize_ai_fields(cfg: dict) -> None:
+    """Apply validation/clamping to the AI voice config keys in-place."""
+    cfg["ai_voice_mode"] = normalize_ai_voice_mode(cfg.get("ai_voice_mode", "rvc"))
+    cfg["ai_voice_preset"] = normalize_ai_voice_preset(cfg.get("ai_voice_preset", "auto"))
+    cfg["ai_voice_pitch"] = clamp_ai_pitch(cfg.get("ai_voice_pitch", 0))
+    cfg["ai_voice_vad_threshold"] = clamp_ai_vad_threshold(cfg.get("ai_voice_vad_threshold", 0.45))
+    cfg["ai_voice_index_rate"] = clamp_ai_index_rate(cfg.get("ai_voice_index_rate", 0.5))
+    cfg["ai_voice_f0_method"] = normalize_ai_f0_method(cfg.get("ai_voice_f0_method", "fcpe"))
+    cfg["ai_voice_diffusion_steps"] = clamp_ai_diffusion_steps(
+        cfg.get("ai_voice_diffusion_steps", 6)
+    )
+    cfg["ai_voice_monitor"] = bool(cfg.get("ai_voice_monitor", False))
+    try:
+        monitor_vol = float(cfg.get("ai_voice_monitor_volume", 0.85))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        monitor_vol = 0.85
+    cfg["ai_voice_monitor_volume"] = max(0.0, min(1.0, monitor_vol))
+    if not isinstance(cfg.get("ai_voice_hotkey"), str):
+        cfg["ai_voice_hotkey"] = DEFAULT_CONFIG["ai_voice_hotkey"]
+    for key in ("ai_voice_selected_rvc", "ai_voice_selected_clone"):
+        if not isinstance(cfg.get(key), str):
+            cfg[key] = ""
 
 # Win32 RegisterHotKey constants
 MOD_ALT = 0x0001
@@ -190,6 +292,7 @@ def load_config(path: Optional[Path] = None) -> dict:
     cfg["bg_mute_percent"] = clamp_bg_mute_percent(cfg.get("bg_mute_percent", 0))
     cfg["clean_game_voice"] = bool(cfg.get("clean_game_voice", True))
     cfg["language"] = normalize_language(cfg.get("language", "en"))
+    _normalize_ai_fields(cfg)
     return cfg
 
 
@@ -207,6 +310,7 @@ def save_config(cfg: dict, path: Optional[Path] = None) -> None:
     out["bg_mute_percent"] = clamp_bg_mute_percent(out.get("bg_mute_percent", 0))
     out["clean_game_voice"] = bool(out.get("clean_game_voice", True))
     out["language"] = normalize_language(out.get("language", "en"))
+    _normalize_ai_fields(out)
     _atomic_write_text(target, json.dumps(out, indent=2))
 
 

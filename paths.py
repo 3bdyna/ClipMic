@@ -118,6 +118,60 @@ def updates_dir() -> Path:
     return d
 
 
+def ai_dir() -> Path:
+    """Per-user root for Live AI Voice Changer data (%LOCALAPPDATA%\\ClipMic\\ai)."""
+    d = user_data_dir() / "ai"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def ai_runtime_dir() -> Path:
+    d = ai_dir() / "runtime"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def ai_bin_dir() -> Path:
+    d = ai_dir() / "bin"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def ai_venv_dir() -> Path:
+    d = ai_dir() / "venv"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def ai_models_dir() -> Path:
+    d = ai_dir() / "models"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def ai_rvc_voices_dir() -> Path:
+    d = ai_dir() / "voices" / "rvc"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def ai_clone_refs_dir() -> Path:
+    d = ai_dir() / "voices" / "clones"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def ai_ipc_dir() -> Path:
+    d = ai_dir() / "ipc"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def ai_worker_script_dir() -> Path:
+    """Bundled read-only AI worker scripts directory."""
+    return bundled_asset("ai_worker")
+
+
 def migrate_legacy_data(legacy_root: Optional[Path] = None) -> bool:
     """One-time safe migration from legacy repo/app-dir files into %LOCALAPPDATA%\\ClipMic.
 

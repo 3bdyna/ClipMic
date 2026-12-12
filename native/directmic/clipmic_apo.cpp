@@ -171,7 +171,7 @@ static const wchar_t *RENDER_STATE_KEY = L"SOFTWARE\\ClipMic\\MicPlugin\\RenderE
 #ifndef CLIPMIC_STATE_ROOT
 #define CLIPMIC_STATE_ROOT HKEY_LOCAL_MACHINE
 #endif
-static const uint32_t EFFECT_VERSION = 1;
+static const uint32_t EFFECT_VERSION = 2;
 static const GUID MODE_GUID_DEFAULT =
     {0xc18e2f7e, 0x933d, 0x4965, {0xb7, 0xd1, 0x1e, 0xef, 0x22, 0x8d, 0x2a, 0xf3}};
 static const GUID MODE_GUID_COMMS =
@@ -192,6 +192,15 @@ static const uint32_t RENDER_SLOT_FRAMES = 65536;  // ~1.36s at 48 kHz (256 KB p
 static const uint32_t RENDER_SLOT_BYTES = RENDER_SLOT_FRAMES * 2 * sizeof(int16_t);
 static const uint64_t RENDER_READER_ACTIVE_MS = 5000;
 static const uint64_t RENDER_SLOT_STALE_MS = 3000;
+
+// Dry microphone tap (mic_tap_ring.bin): captured BEFORE MODE_ADD/MODE_REPLACE mutates the buffer,
+// so AI voice processing never feeds back into itself.
+static const uint32_t MIC_TAP_MAGIC = 0x434d4d54;  // "CMMT"
+static const uint32_t MIC_TAP_VERSION = 1;
+static const uint32_t MIC_TAP_HEADER_BYTES = 4096;
+static const uint32_t MIC_TAP_CAPACITY = 65536;  // mono float32 frames (power of two)
+static const uint64_t MIC_TAP_READER_ACTIVE_MS = 2000;
+static const uint64_t MIC_TAP_OWNER_STALE_MS = 1500;
 static const wchar_t *APO_CLASS_KEY =
     L"SYSTEM\\CurrentControlSet\\Control\\Class\\{5989fce8-9cd0-467d-8a6a-5419e31529d4}";
 static const wchar_t *EAPO_KEY = L"SOFTWARE\\EqualizerAPO\\Child APOs";
@@ -276,6 +285,21 @@ struct RenderRingHeader {
     uint32_t pad0;                   // 20
     volatile uint64_t reader_tick;   // 24
     uint8_t pad1[224];               // 32..255
+};
+
+struct MicTapHeader {
+    uint32_t magic;                  // 0
+    uint32_t version;                // 4
+    uint32_t capacity;               // 8
+    volatile uint32_t rate;          // 12
+    volatile uint64_t write_pos;     // 16
+    volatile uint64_t apo_tick;      // 24
+    volatile uint64_t reader_tick;   // 32
+    volatile LONG owner;             // 40
+    volatile uint32_t channels;      // 44
+    volatile uint32_t effect_ver;    // 48
+    uint32_t pad0;                   // 52
+    volatile uint64_t blocks;        // 56  (total 64 bytes)
 };
 #pragma pack(pop)
 
@@ -589,6 +613,10 @@ public:
         if (!discovery && !m_ring && !guarded([](void *p) { ((ClipMicAPO *)p)->openRing(); }, this)) {
             m_ring = NULL;
         }
+        if (!discovery && !m_tap) {
+            if (!guarded([](void *p) { ((ClipMicAPO *)p)->openTapRing(); }, this))
+                closeTapRing();
+        }
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE IsInputFormatSupported(IAudioMediaType *opp, IAudioMediaType *req,
@@ -631,6 +659,10 @@ public:
         m_restUntil = 0;
         if (!m_ring) {
             guarded([](void *p) { ((ClipMicAPO *)p)->openRing(); }, this);
+        }
+        if (!m_tap) {
+            if (!guarded([](void *p) { ((ClipMicAPO *)p)->openTapRing(); }, this))
+                closeTapRing();
         }
         if (m_snap) HeapFree(GetProcessHeap(), 0, m_snap);
         if (m_work) HeapFree(GetProcessHeap(), 0, m_work);
@@ -700,6 +732,8 @@ private:
         if (m_view) UnmapViewOfFile(m_view);
         if (m_map) CloseHandle(m_map);
         if (m_file != INVALID_HANDLE_VALUE) CloseHandle(m_file);
+        if (m_tap && m_tap->owner == m_id) InterlockedCompareExchange(&m_tap->owner, 0, m_id);
+        closeTapRing();
         InterlockedDecrement(&g_objects);
     }
 
@@ -955,6 +989,66 @@ private:
         h->effect_version = EFFECT_VERSION;
     }
 
+    // Dry mic tap ring: totally optional. A missing/invalid mic_tap_ring.bin (older installs)
+    // simply disables the tap and leaves audio processing untouched.
+    void openTapRing() {
+        if (m_tap) return;
+        closeTapRing();
+        initDataDir();
+        wchar_t path[MAX_PATH];
+        _snwprintf(path, MAX_PATH, L"%ls\\mic_tap_ring.bin", g_dataDir);
+        path[MAX_PATH - 1] = 0;
+        m_tapFile = CreateFileW(path, GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (m_tapFile == INVALID_HANDLE_VALUE) return;  // non-fatal
+        uint64_t need = (uint64_t)MIC_TAP_HEADER_BYTES + (uint64_t)MIC_TAP_CAPACITY * sizeof(float);
+        LARGE_INTEGER size;
+        if (!GetFileSizeEx(m_tapFile, &size) || (uint64_t)size.QuadPart < need) {
+            closeTapRing();
+            return;
+        }
+        m_tapMap = CreateFileMappingW(m_tapFile, NULL, PAGE_READWRITE, 0, 0, NULL);
+        if (!m_tapMap) {
+            closeTapRing();
+            return;
+        }
+        MicTapHeader *h = (MicTapHeader *)MapViewOfFile(m_tapMap, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+        if (!h) {
+            closeTapRing();
+            return;
+        }
+        m_tapView = h;
+        if (h->magic != MIC_TAP_MAGIC || h->version != MIC_TAP_VERSION ||
+                h->capacity != MIC_TAP_CAPACITY) {
+            logf("openTapRing: unexpected header (magic %08lx, version %lu, capacity %lu)",
+                 (unsigned long)h->magic, (unsigned long)h->version, (unsigned long)h->capacity);
+            closeTapRing();
+            return;
+        }
+        m_tap = h;
+        m_tapData = (float *)((BYTE *)h + MIC_TAP_HEADER_BYTES);
+        m_tapMask = MIC_TAP_CAPACITY - 1;
+    }
+
+    void closeTapRing() {
+        m_tap = NULL;
+        m_tapData = NULL;
+        m_tapMask = 0;
+        if (m_tapView) {
+            UnmapViewOfFile(m_tapView);
+            m_tapView = NULL;
+        }
+        if (m_tapMap) {
+            CloseHandle(m_tapMap);
+            m_tapMap = NULL;
+        }
+        if (m_tapFile != INVALID_HANDLE_VALUE) {
+            CloseHandle(m_tapFile);
+            m_tapFile = INVALID_HANDLE_VALUE;
+        }
+    }
+
     Slot *slots() { return (Slot *)((BYTE *)m_ring + SLOT_OFFSET); }
 
     void claimSlot() {
@@ -1041,7 +1135,54 @@ private:
         floatToInt(m_kind, m_work, valid ? m_snap : NULL, (void *)o->pBuffer, n);
     }
 
+    // Zero-overhead dry tap. Called at the very top of process(), BEFORE MODE_ADD/MODE_REPLACE
+    // mutates the buffer, so the captured signal is always the raw microphone input.
+    void writeDryTap(const float *buf, UINT32 frames, UINT32 ch, bool silent, uint64_t now) {
+        MicTapHeader *t = m_tap;
+        if (!t) return;
+        if (now - t->reader_tick > MIC_TAP_READER_ACTIVE_MS) return;
+        if (t->magic != MIC_TAP_MAGIC || t->version != MIC_TAP_VERSION ||
+                t->capacity != m_tapMask + 1)
+            return;
+        if (!frames) return;
+        LONG cur = t->owner;
+        if (cur != m_id) {
+            bool claimable = cur == 0 || now - t->apo_tick > MIC_TAP_OWNER_STALE_MS;
+            if (!claimable) return;  // another live APO instance owns the tap
+            if (InterlockedCompareExchange(&t->owner, m_id, cur) != cur) return;
+        }
+        uint64_t wp = t->write_pos;
+        uint32_t mask = m_tapMask;
+        float *dst = m_tapData;
+        if (!dst) return;
+        if (silent || !buf || !ch) {
+            for (UINT32 i = 0; i < frames; i++) dst[(uint32_t)((wp + i) & mask)] = 0.0f;
+        } else {
+            float inv = 1.0f / (float)ch;
+            for (UINT32 i = 0; i < frames; i++) {
+                const float *p = buf + (size_t)i * ch;
+                float sum = 0.0f;
+                for (UINT32 c = 0; c < ch; c++) sum += clean(p[c]);
+                float v = sum * inv;
+                dst[(uint32_t)((wp + i) & mask)] = clean(v);
+            }
+        }
+        t->rate = m_rate;
+        t->channels = ch;
+        t->effect_ver = EFFECT_VERSION;
+        t->apo_tick = now;
+        t->blocks = t->blocks + 1;
+        MemoryBarrier();
+        t->write_pos = wp + frames;
+    }
+
     void process(APO_CONNECTION_PROPERTY *o) {
+        uint64_t now = GetTickCount64();
+        UINT32 frames = o->u32ValidFrameCount;
+        UINT32 ch = m_channels;
+        float *buf = (float *)o->pBuffer;
+        bool silent = o->u32BufferFlags != BUFFER_VALID;
+        writeDryTap(buf, frames, ch, silent, now);
         RingHeader *h = m_ring;
         if (!headerOk()) {
             m_synced = false;
@@ -1049,13 +1190,8 @@ private:
             m_repW = 0.0f;
             return;
         }
-        uint64_t now = GetTickCount64();
         if (m_slot && m_slot->owner != m_id) m_slot = NULL;
         if (!m_slot && m_locked) claimSlot();
-        UINT32 frames = o->u32ValidFrameCount;
-        UINT32 ch = m_channels;
-        float *buf = (float *)o->pBuffer;
-        bool silent = o->u32BufferFlags != BUFFER_VALID;
         uint64_t wp = h->write_pos;
         bool board = h->enabled && now - h->board_tick <= BOARD_STALE_MS && wp <= POS_MAX;
         bool replaceMode = h->mode == MODE_REPLACE;
@@ -1139,6 +1275,12 @@ private:
     void *m_view = NULL;
     RingHeader *m_ring = NULL;
     Slot *m_slot = NULL;
+    HANDLE m_tapFile = INVALID_HANDLE_VALUE;
+    HANDLE m_tapMap = NULL;
+    void *m_tapView = NULL;
+    MicTapHeader *m_tap = NULL;
+    float *m_tapData = NULL;
+    uint32_t m_tapMask = 0;
     float *m_snap = NULL;
     float *m_work = NULL;
     UINT32 m_snapFrames = 0;

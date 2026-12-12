@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QSpinBox,
+    QStackedWidget,
     QStyle,
     QVBoxLayout,
     QWidget,
@@ -100,6 +101,7 @@ from hotkeys import (
 )
 from i18n import get_lang, is_rtl, localize_effect_name, ltr, set_lang, t
 from mic_inject import MicInjector, list_microphones
+from voice_changer_ui import VoiceChangerWidget, live_dot_icon
 
 # Tactile Field-Recorder / Hardware Audio Deck Design Tokens
 _MONO_FONT = '"IBM Plex Mono", "Cascadia Mono", Consolas, monospace'
@@ -4007,6 +4009,7 @@ class MainWindow(QMainWindow):
     render_device_changed = Signal()
     buffer_duration_changed = Signal(int)
     language_changed = Signal(str)
+    live_voice_toggle_requested = Signal()
 
     _BUFFER_PRESETS: tuple[int, ...] = (10, 15, 30, 60, 120)
     _MIN_WIDTH: int = 720
@@ -4147,6 +4150,19 @@ class MainWindow(QMainWindow):
         top.addWidget(brand)
         top.addSpacing(4)
         top.addWidget(self._status_badge)
+
+        # Compact "AI Live" pill: only visible while live AI voice is running.
+        self._ai_live_active: bool = False
+        self._ai_live_label: str = ""
+        self._ai_live_pill = QPushButton()
+        self._ai_live_pill.setObjectName("Accent")
+        self._ai_live_pill.setMinimumHeight(26)
+        self._ai_live_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ai_live_pill.setToolTip(t("ai.pill_tooltip"))
+        self._ai_live_pill.setVisible(False)
+        self._ai_live_pill.clicked.connect(lambda: self._switch_view(1))
+        top.addWidget(self._ai_live_pill)
+
         top.addStretch()
 
         self._bg_mute_ctrl = BgMuteControl(self._bg_mute_bridge, self)
@@ -4165,6 +4181,40 @@ class MainWindow(QMainWindow):
         self._lang_btn.clicked.connect(self._on_toggle_language)
         top.addWidget(self._lang_btn)
         root.addLayout(top)
+
+        # Segmented primary view switcher (Soundboard <-> Live AI Voice)
+        view_bar = QHBoxLayout()
+        view_bar.setContentsMargins(0, 0, 0, 0)
+        view_bar.setSpacing(8)
+        self._tab_seg = QFrame()
+        self._tab_seg.setObjectName("SegmentedControl")
+        tab_lay = QHBoxLayout(self._tab_seg)
+        tab_lay.setContentsMargins(3, 3, 3, 3)
+        tab_lay.setSpacing(2)
+        self._tab_soundboard_btn = QPushButton(t("ai.tab_soundboard"))
+        self._tab_voice_ai_btn = QPushButton(t("ai.tab_voice_ai"))
+        for idx, tab_btn in enumerate((self._tab_soundboard_btn, self._tab_voice_ai_btn)):
+            tab_btn.setObjectName("BufPresetBtn")
+            tab_btn.setCheckable(True)
+            tab_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            tab_btn.setMinimumHeight(28)
+            tab_btn.setIconSize(QSize(12, 12))
+            tab_btn.clicked.connect(lambda _=False, i=idx: self._switch_view(i))
+            tab_lay.addWidget(tab_btn)
+        self._tab_soundboard_btn.setChecked(True)
+        view_bar.addWidget(self._tab_seg)
+        view_bar.addStretch()
+        root.addLayout(view_bar)
+
+        # Page 0 = soundboard/capture/settings/clips, Page 1 = Live AI Voice
+        self._view_stack = QStackedWidget()
+        self._view_stack.setObjectName("ViewStack")
+        page0 = QWidget()
+        page0_lay = QVBoxLayout(page0)
+        page0_lay.setContentsMargins(0, 0, 0, 0)
+        page0_lay.setSpacing(10)
+        self._view_stack.addWidget(page0)
+        root.addWidget(self._view_stack, 1)
 
         # Impossible-to-miss banner when active headset does not have Pre-Mix Clean Voice enabled
         self._render_apo_banner = QFrame()
@@ -4190,7 +4240,7 @@ class MainWindow(QMainWindow):
         rb_lay.addWidget(self._render_banner_btn)
         self._render_apo_banner.setVisible(False)
         self._render_banner_mode: str = "enable"  # "enable" | "sound_settings"
-        root.addWidget(self._render_apo_banner)
+        page0_lay.addWidget(self._render_apo_banner)
 
         # Instant Capture, Global Stop Bar & OLED Telemetry Strip
         cap_card = QFrame()
@@ -4292,7 +4342,7 @@ class MainWindow(QMainWindow):
             buf_s, int(getattr(self._ring, "sample_rate", 48000)), False
         )
         cap_outer.addWidget(self._telemetry_strip)
-        root.addWidget(cap_card)
+        page0_lay.addWidget(cap_card)
 
         # Collapsible Audio & Capture Settings Toggle Bar
         toggle_row = QHBoxLayout()
@@ -4308,7 +4358,7 @@ class MainWindow(QMainWindow):
         self._setup_toggle_btn.toggled.connect(self._on_setup_section_toggled)
         toggle_row.addWidget(self._setup_toggle_btn)
         toggle_row.addStretch()
-        root.addLayout(toggle_row)
+        page0_lay.addLayout(toggle_row)
 
         self._setup_section = QWidget()
         self._setup_section.setSizePolicy(
@@ -4514,14 +4564,14 @@ class MainWindow(QMainWindow):
         listen_outer.addWidget(self._listen_oled)
 
         setup_lay.addWidget(listen_card)
-        root.addWidget(self._setup_section)
+        page0_lay.addWidget(self._setup_section)
 
         # Compact Drag-and-Drop Audio/Video File Import Zone
         self._drop_zone = _AudioDropZone()
         self._drop_zone.setToolTip(t("main.drop_tooltip"))
         self._drop_zone.file_dropped.connect(self.import_audio_file)
         self._drop_zone.browse_clicked.connect(self._browse_import_audio)
-        root.addWidget(self._drop_zone)
+        page0_lay.addWidget(self._drop_zone)
 
         # Saved Clips Header
         list_hdr = QHBoxLayout()
@@ -4533,7 +4583,7 @@ class MainWindow(QMainWindow):
         list_hdr.addWidget(self._saved_clips_lbl)
         list_hdr.addStretch()
         list_hdr.addWidget(self._count_lbl)
-        root.addLayout(list_hdr)
+        page0_lay.addLayout(list_hdr)
 
         # Saved Clips Scroll List
         self._scroll = QScrollArea()
@@ -4546,7 +4596,23 @@ class MainWindow(QMainWindow):
         self._list_layout.setSpacing(8)
         self._list_layout.addStretch()
         self._scroll.setWidget(self._list_host)
-        root.addWidget(self._scroll, 1)
+        page0_lay.addWidget(self._scroll, 1)
+
+        # Page 1: Live AI Voice Changer (dual-mode RVC / voice clone)
+        self._voice_changer = VoiceChangerWidget(
+            self._injector,
+            self._config,
+            clips_provider=lambda: list(self._clips),
+            on_config_changed=self._on_ai_config_changed,
+            on_request_apo_update=self._on_request_apo_update_from_ai,
+            on_clip_cloned=self._on_ai_clip_cloned,
+        )
+        self._voice_changer.live_state_changed.connect(self._on_ai_live_state_changed)
+        self._voice_changer.hotkey_changed.connect(lambda _hk: self._persist_and_bind())
+        self._voice_changer.status_toast.connect(self._show_status_toast)
+        self._view_stack.addWidget(self._voice_changer)
+        self.live_voice_toggle_requested.connect(self._voice_changer.toggle_live_voice)
+        self._switch_view(0)
 
         # Hardware Footer Strip (#202226 with 1px #191b1e top border)
         footer_strip = QFrame()
@@ -4628,6 +4694,84 @@ class MainWindow(QMainWindow):
         if paths.is_frozen():
             self._startup_update_timer.start()
 
+    # ------------------------------------------------------------------
+    # view switcher & Live AI Voice integration
+    # ------------------------------------------------------------------
+    def _switch_view(self, index: int) -> None:
+        """Switch between the Soundboard (0) and Live AI Voice (1) pages."""
+        stack = getattr(self, "_view_stack", None)
+        if stack is None:
+            return
+        page = 1 if int(index) >= 1 else 0
+        stack.setCurrentIndex(page)
+        self._tab_soundboard_btn.setChecked(page == 0)
+        self._tab_voice_ai_btn.setChecked(page == 1)
+        if page == 1 and getattr(self, "_voice_changer", None) is not None:
+            self._voice_changer.refresh_clips()
+
+    def _on_ai_live_state_changed(self, active: bool, voice_label: str) -> None:
+        """Mirror Live AI Voice state into the header pill and the AI tab icon."""
+        self._ai_live_active = bool(active)
+        self._ai_live_label = str(voice_label or "")
+        if self._ai_live_active:
+            voice = self._ai_live_label or t("ai.voice_none")
+            self._ai_live_pill.setText(t("ai.pill_active", voice=ltr(voice)))
+        self._ai_live_pill.setToolTip(t("ai.pill_tooltip"))
+        self._ai_live_pill.setVisible(self._ai_live_active)
+        self._tab_voice_ai_btn.setIcon(
+            live_dot_icon("#65d692") if self._ai_live_active else QIcon()
+        )
+
+    def _on_ai_config_changed(self) -> None:
+        """Persist AI voice settings edited on the Live AI Voice page."""
+        self._on_save_state(self._config, self._clips)
+
+    def _on_request_apo_update_from_ai(self) -> None:
+        """Install/refresh the Direct-Mic APO dry tap requested from the AI page."""
+        if self._apo_worker is not None and self._apo_worker.isRunning():
+            return
+        st = self._injector.refresh_apo_status()
+        if not st.get("dll_built"):
+            QMessageBox.warning(
+                self, t("main.err_apo_missing_title"), t("main.err_apo_missing_body")
+            )
+            return
+        guid = self._current_mic_guid()
+        if not guid:
+            QMessageBox.warning(self, t("main.err_no_mic_title"), t("main.err_no_mic_body"))
+            return
+        self._start_apo_action("install", guid, "main.enabling", "main.apo_status_enabling")
+
+    def _on_ai_clip_cloned(self, wav_path: Path, display_name: str) -> None:
+        """Adopt an offline AI-converted clip into the soundboard library."""
+        src = Path(wav_path)
+        if not src.is_file():
+            raise FileNotFoundError(t("ai.err_clip_missing"))
+        clip_id = uuid.uuid4().hex[:12]
+        dest = paths.clips_dir() / f"ai_{clip_id}.wav"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dest)
+        try:
+            duration = float(probe_wav_duration(dest) or 0.0)
+        except Exception:
+            duration = 0.0
+        entry = ClipEntry(
+            id=clip_id,
+            name=str(display_name or t("ai.cloned_default_name")),
+            file=str(dest.relative_to(paths.user_data_dir())),
+            hotkey="",
+            preset=t("ai.cloned_preset"),
+            duration=round(duration, 2),
+            source_dir="",
+            selected_keys=[],
+            trim_start=0.0,
+            trim_end=round(duration, 3),
+            effect_id="normal",
+        )
+        self._register_clip(entry)
+        self._voice_changer.refresh_clips()
+        self._show_status_toast(t("ai.toast_clip_added", name=entry.name))
+
     def _on_toggle_language(self) -> None:
         new_lang = "ar" if get_lang() == "en" else "en"
         set_lang(new_lang)
@@ -4678,6 +4822,12 @@ class MainWindow(QMainWindow):
         self._effects_btn.setToolTip(t("main.effects_tooltip"))
         self._lang_btn.setText(t("lang.toggle_btn"))
         self._lang_btn.setToolTip(t("lang.tooltip"))
+
+        self._tab_soundboard_btn.setText(t("ai.tab_soundboard"))
+        self._tab_voice_ai_btn.setText(t("ai.tab_voice_ai"))
+        self._tab_soundboard_btn.setToolTip(t("ai.tab_soundboard"))
+        self._tab_voice_ai_btn.setToolTip(t("ai.tab_voice_ai"))
+        self._on_ai_live_state_changed(self._ai_live_active, self._ai_live_label)
 
         self._clip_hk_lbl.setText(t("main.clip_hk_label"))
         self._stop_hk_lbl.setText(t("main.stop_hk_label"))
@@ -4755,6 +4905,9 @@ class MainWindow(QMainWindow):
         self._update_duration_labels()
         self._refresh_status()
         self._rebuild_clip_list()
+        changer = getattr(self, "_voice_changer", None)
+        if changer is not None:
+            changer.retranslate_ui()
 
     def _start_device_scan(self) -> None:
         if self._scan_thread is not None and self._scan_thread.isRunning():
@@ -4882,6 +5035,12 @@ class MainWindow(QMainWindow):
 
     def shutdown(self) -> None:
         """Stop timers, background scan/decode/update threads, and any open popups cleanly."""
+        changer = getattr(self, "_voice_changer", None)
+        if changer is not None:
+            try:
+                changer.shutdown()
+            except Exception:
+                pass
         self.restore_bg_audio()
         self._status_restore_timer.stop()
         self._tray_trim_timer.stop()
@@ -5535,6 +5694,9 @@ class MainWindow(QMainWindow):
 
     def _refresh_status(self) -> None:
         st = self._injector.refresh_apo_status()
+        changer = getattr(self, "_voice_changer", None)
+        if changer is not None:
+            changer.refresh_apo_status(st)
         if self._ring.is_reconnecting:
             buf_state = t("main.buf_reconnecting")
         elif self._ring.is_running:
@@ -6415,6 +6577,9 @@ class MainWindow(QMainWindow):
         self._persist_and_bind()
 
     def _rebuild_clip_list(self) -> None:
+        changer = getattr(self, "_voice_changer", None)
+        if changer is not None:
+            changer.refresh_clips()
         while self._list_layout.count() > 1:
             item = self._list_layout.takeAt(0)
             w = item.widget()

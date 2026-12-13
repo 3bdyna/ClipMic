@@ -47,6 +47,7 @@ logger = logging.getLogger("clipmic.ai_runtime")
 __all__ = [
     "AI_PACK_VERSION",
     "ALLOWED_DOWNLOAD_HOSTS",
+    "COMMUNITY_RVC_VOICES",
     "AiPackCancelled",
     "AiPackError",
     "GpuInfo",
@@ -61,6 +62,8 @@ __all__ = [
     "install_ai_pack",
     "uninstall_ai_pack",
     "list_rvc_voices",
+    "list_community_rvc_voices",
+    "download_community_rvc_voice",
     "import_rvc_voice",
     "rename_rvc_voice",
     "delete_rvc_voice",
@@ -1957,6 +1960,7 @@ def _rvc_entry(
     name: str,
     pth: Optional[Path],
     index: Optional[Path],
+    catalog_id: str = "",
 ) -> dict:
     return {
         "id": voice_id,
@@ -1964,7 +1968,256 @@ def _rvc_entry(
         "pth_path": str(pth) if pth is not None else "",
         "index_path": str(index) if index is not None else "",
         "size_mb": round(_size_mb(pth) + _size_mb(index), 3),
+        "catalog_id": str(catalog_id or ""),
     }
+
+
+# Verified public Hugging Face RVC v2 voice packs (all URLs strictly allowlisted HTTPS).
+COMMUNITY_RVC_VOICES: tuple[dict, ...] = (
+    # ---- Arab Singers & Legends ----
+    {
+        "id": "amr_diab",
+        "name_en": "Amr Diab",
+        "name_ar": "عمرو دياب",
+        "category": "arab_stars",
+        "url": "https://huggingface.co/MegaChud/Diab350/resolve/main/diab.zip",
+        "index_url": "",
+        "filename": "amr_diab.zip",
+        "approx_mb": 77,
+    },
+    {
+        "id": "fairuz",
+        "name_en": "Fairuz",
+        "name_ar": "فيروز",
+        "category": "arab_stars",
+        "url": "https://huggingface.co/MegaChud/Fairuz-200-RVC/resolve/main/fairuz.zip",
+        "index_url": "",
+        "filename": "fairuz.zip",
+        "approx_mb": 222,
+    },
+    {
+        "id": "nancy_ajram",
+        "name_en": "Nancy Ajram",
+        "name_ar": "نانسي عجرم",
+        "category": "arab_stars",
+        "url": "https://huggingface.co/emer4ldz/nancyajram/resolve/main/Nancy%20Ajram%20%28RVC%20v2%29%20400%20Epochs.zip",
+        "index_url": "",
+        "filename": "nancy_ajram.zip",
+        "approx_mb": 74,
+    },
+    {
+        "id": "sherine",
+        "name_en": "Sherine Abdel Wahab",
+        "name_ar": "شيرين عبد الوهاب",
+        "category": "arab_stars",
+        "url": "https://huggingface.co/MegaChud/SherineAbdelwahab-500/resolve/main/sherine.zip",
+        "index_url": "",
+        "filename": "sherine.zip",
+        "approx_mb": 186,
+    },
+    {
+        "id": "elissa",
+        "name_en": "Elissa",
+        "name_ar": "إليسا",
+        "category": "arab_stars",
+        "url": "https://huggingface.co/MegaChud/Elissa-150/resolve/main/Elissa150.zip",
+        "index_url": "",
+        "filename": "elissa.zip",
+        "approx_mb": 193,
+    },
+    {
+        "id": "tamer_hosny",
+        "name_en": "Tamer Hosny",
+        "name_ar": "تامر حسني",
+        "category": "arab_stars",
+        "url": "https://huggingface.co/emer4ldz/tamer/resolve/main/tamer%20v2%20325%20epoch.zip",
+        "index_url": "",
+        "filename": "tamer_hosny.zip",
+        "approx_mb": 62,
+    },
+    {
+        "id": "abdel_halim",
+        "name_en": "Abdel Halim Hafez",
+        "name_ar": "عبد الحليم حافظ",
+        "category": "arab_stars",
+        "url": "https://huggingface.co/BishoyMilad/Abd-el-Halim-voice/resolve/main/Abd-El-Halimv1.2.zip",
+        "index_url": "",
+        "filename": "abdel_halim.zip",
+        "approx_mb": 88,
+    },
+    {
+        "id": "ahmed_saad",
+        "name_en": "Ahmed Saad",
+        "name_ar": "أحمد سعد",
+        "category": "arab_stars",
+        "url": "https://huggingface.co/MegaChud/ahmedsa3d-500/resolve/main/ahmedsa3d.zip",
+        "index_url": "",
+        "filename": "ahmed_saad.zip",
+        "approx_mb": 284,
+    },
+    {
+        "id": "angham",
+        "name_en": "Angham",
+        "name_ar": "أنغام",
+        "category": "arab_stars",
+        "url": "https://huggingface.co/MegaChud/Angham-350/resolve/main/angham350.zip",
+        "index_url": "",
+        "filename": "angham.zip",
+        "approx_mb": 219,
+    },
+    {
+        "id": "hakim",
+        "name_en": "Hakim",
+        "name_ar": "حكيم",
+        "category": "arab_stars",
+        "url": "https://huggingface.co/MegaChud/hakim500/resolve/main/hakim500.zip",
+        "index_url": "",
+        "filename": "hakim.zip",
+        "approx_mb": 207,
+    },
+    {
+        "id": "omar_souleyman",
+        "name_en": "Omar Souleyman",
+        "name_ar": "عمر سليمان",
+        "category": "arab_stars",
+        "url": "https://huggingface.co/MegaChud/Omar-Souleyman500/resolve/main/omar-souleyman.zip",
+        "index_url": "",
+        "filename": "omar_souleyman.zip",
+        "approx_mb": 259,
+    },
+    {
+        "id": "balqees",
+        "name_en": "Balqees",
+        "name_ar": "بلقيس",
+        "category": "arab_stars",
+        "url": "https://huggingface.co/MAKHLWF/balqis/resolve/main/balqis.zip",
+        "index_url": "",
+        "filename": "balqees.zip",
+        "approx_mb": 104,
+    },
+    # ---- Arab Creators & Spacetoon ----
+    {
+        "id": "banderitax",
+        "name_en": "BanderitaX",
+        "name_ar": "بندريتا",
+        "category": "arab_creators",
+        "url": "https://huggingface.co/Shu-Kun/banderitax/resolve/main/banderitax.zip",
+        "index_url": "",
+        "filename": "banderitax.zip",
+        "approx_mb": 81,
+    },
+    {
+        "id": "barrytube",
+        "name_en": "BarryTube",
+        "name_ar": "باري تيوب",
+        "category": "arab_creators",
+        "url": "https://huggingface.co/niobures/RVC-Models/resolve/main/Arabs/%D0%90%D1%80%D0%B0%D0%B1%D1%81%D0%BA%D0%B8%D0%B5%20%D1%8E%D1%82%D1%83%D0%B1%D0%B5%D1%80%D1%8B/BarryTube.zip",
+        "index_url": "",
+        "filename": "barrytube.zip",
+        "approx_mb": 100,
+    },
+    {
+        "id": "hussain_abdullah",
+        "name_en": "Hussain Abdullah",
+        "name_ar": "حسين عبدالله",
+        "category": "arab_creators",
+        "url": "https://huggingface.co/niobures/RVC-Models/resolve/main/Arabs/%D0%91%D0%BB%D0%BE%D0%B3%D0%B5%D1%80%D1%8B%20%D0%B8%20%D0%B2%D0%B5%D0%B4%D1%83%D1%89%D0%B8%D0%B5/Hussain%20Abdullah/Hussain%20Abdullah_e300_s7800.pth",
+        "index_url": "https://huggingface.co/niobures/RVC-Models/resolve/main/Arabs/%D0%91%D0%BB%D0%BE%D0%B3%D0%B5%D1%80%D1%8B%20%D0%B8%20%D0%B2%D0%B5%D0%B4%D1%83%D1%89%D0%B8%D0%B5/Hussain%20Abdullah/added_IVF1074_Flat_nprobe_1_Hussain%20Abdullah_v2.index",
+        "filename": "hussain_abdullah.pth",
+        "approx_mb": 56,
+    },
+    {
+        "id": "spacetoon_rotk",
+        "name_en": "Spacetoon Classic (ROTK)",
+        "name_ar": "سبيستون (صقور الأرض)",
+        "category": "arab_creators",
+        "url": "https://huggingface.co/nnumber5/SpaceToon_ROTK/resolve/main/SpaceToon_ROTK.zip",
+        "index_url": "",
+        "filename": "spacetoon_rotk.zip",
+        "approx_mb": 152,
+    },
+    # ---- Iconic Cartoons, Movies & Gaming ----
+    {
+        "id": "spongebob",
+        "name_en": "SpongeBob",
+        "name_ar": "سبونج بوب",
+        "category": "characters",
+        "url": "https://huggingface.co/binant/SpongeBob_SquarePants__RVC_v2_/resolve/main/model.pth",
+        "index_url": "",
+        "filename": "spongebob.pth",
+        "approx_mb": 54,
+    },
+    {
+        "id": "patrick_star",
+        "name_en": "Patrick Star",
+        "name_ar": "بسيط نجم",
+        "category": "characters",
+        "url": "https://huggingface.co/binant/Patrick_Star__RVC_v2_/resolve/main/model.pth",
+        "index_url": "",
+        "filename": "patrick_star.pth",
+        "approx_mb": 54,
+    },
+    {
+        "id": "plankton",
+        "name_en": "Plankton",
+        "name_ar": "شمشون",
+        "category": "characters",
+        "url": "https://huggingface.co/binant/plankton_spongebob/resolve/main/model.pth",
+        "index_url": "https://huggingface.co/binant/plankton_spongebob/resolve/main/model.index",
+        "filename": "plankton.pth",
+        "approx_mb": 58,
+    },
+    {
+        "id": "peter_griffin",
+        "name_en": "Peter Griffin",
+        "name_ar": "بيتر غريفين",
+        "category": "characters",
+        "url": "https://huggingface.co/binant/Peter_Griffin__Family_Guy___RVC_V2__300_Epoch/resolve/main/model.pth",
+        "index_url": "",
+        "filename": "peter_griffin.pth",
+        "approx_mb": 54,
+    },
+    {
+        "id": "darth_vader",
+        "name_en": "Darth Vader",
+        "name_ar": "دارث فيدر",
+        "category": "characters",
+        "url": "https://huggingface.co/binant/darth_vader-male/resolve/main/model.pth",
+        "index_url": "https://huggingface.co/binant/darth_vader-male/resolve/main/model.index",
+        "filename": "darth_vader.pth",
+        "approx_mb": 58,
+    },
+    {
+        "id": "morgan_freeman",
+        "name_en": "Morgan Freeman",
+        "name_ar": "مورغان فريمان",
+        "category": "characters",
+        "url": "https://huggingface.co/binant/morgan_freeman-male/resolve/main/model.pth",
+        "index_url": "https://huggingface.co/binant/morgan_freeman-male/resolve/main/model.index",
+        "filename": "morgan_freeman.pth",
+        "approx_mb": 60,
+    },
+    {
+        "id": "joker_arkham",
+        "name_en": "Joker (Arkham)",
+        "name_ar": "الجوكر",
+        "category": "characters",
+        "url": "https://huggingface.co/binant/joker_arkham/resolve/main/model.pth",
+        "index_url": "https://huggingface.co/binant/joker_arkham/resolve/main/model.index",
+        "filename": "joker_arkham.pth",
+        "approx_mb": 58,
+    },
+    {
+        "id": "minecraft_villager",
+        "name_en": "Minecraft Villager",
+        "name_ar": "قروي ماينكرافت",
+        "category": "characters",
+        "url": "https://huggingface.co/binant/villager_nitwit_it/resolve/main/model.pth",
+        "index_url": "https://huggingface.co/binant/villager_nitwit_it/resolve/main/model.index",
+        "filename": "minecraft_villager.pth",
+        "approx_mb": 58,
+    },
+)
 
 
 def list_rvc_voices() -> list[dict]:
@@ -1989,19 +2242,156 @@ def list_rvc_voices() -> list[dict]:
                 if not index.is_file():
                     index = _first_file(child, "*.index")
                 name = _clean_display_name(meta.get("name"), child.name)
-                entries.append(_rvc_entry(child.name, name, pth, index))
+                catalog_id = str(meta.get("catalog_id") or "")
+                entries.append(_rvc_entry(child.name, name, pth, index, catalog_id=catalog_id))
             elif child.is_file() and child.suffix.lower() == ".pth":
                 stem = child.stem
                 meta = _read_json_dict(child.with_suffix(".json"))
                 name = _clean_display_name(meta.get("name"), stem)
                 index = _first_file(root, f"{stem}.index") or _first_file(root, f"{stem}.INDEX")
-                entries.append(_rvc_entry(_sanitize_voice_id(stem), name, child, index))
+                catalog_id = str(meta.get("catalog_id") or "")
+                entries.append(_rvc_entry(_sanitize_voice_id(stem), name, child, index, catalog_id=catalog_id))
         except OSError as exc:
             logger.debug("Skipping unreadable RVC voice %s: %s", child, exc)
             continue
 
     entries.sort(key=lambda item: (str(item.get("name") or "").casefold(), str(item.get("id") or "")))
     return entries
+
+
+def list_community_rvc_voices() -> list[dict]:
+    """Return curated Hugging Face RVC v2 voices annotated with local install status."""
+    installed_by_cat: dict[str, dict] = {}
+    for entry in list_rvc_voices():
+        cid = str(entry.get("catalog_id") or "")
+        if cid:
+            installed_by_cat[cid] = entry
+    out: list[dict] = []
+    for item in COMMUNITY_RVC_VOICES:
+        cid = str(item["id"])
+        existing = installed_by_cat.get(cid)
+        row = dict(item)
+        row["installed"] = existing is not None
+        row["installed_id"] = str(existing["id"]) if existing is not None else ""
+        out.append(row)
+    return out
+
+
+def download_community_rvc_voice(
+    catalog_id: str,
+    display_name: Optional[str] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> dict:
+    """Download and import a verified community RVC v2 voice in one step.
+
+    Reuses an already-imported copy when present, downloads strictly via the
+    HTTPS host allowlist into a temporary file, extracts safely, and stamps
+    ``catalog_id`` into ``meta.json``.
+    """
+    cid = str(catalog_id or "").strip()
+    spec = next((item for item in COMMUNITY_RVC_VOICES if item["id"] == cid), None)
+    if spec is None:
+        raise ValueError(f"Unknown community RVC voice: {cid!r}")
+
+    for existing in list_rvc_voices():
+        if existing.get("catalog_id") == cid:
+            if progress_cb is not None:
+                try:
+                    progress_cb(100.0, existing["name"])
+                except Exception:
+                    pass
+            return existing
+
+    url = str(spec["url"])
+    index_url = str(spec.get("index_url") or "")
+    _validate_download_url(url)
+    if index_url:
+        _validate_download_url(index_url)
+
+    label = _clean_display_name(display_name or spec["name_en"], spec["name_en"])
+    stage_dir = _ai_temp_dir() / f"rvc_dl_{cid}_{uuid.uuid4().hex[:8]}"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    main_file = stage_dir / str(spec["filename"])
+    idx_file = main_file.with_suffix(".index") if index_url else None
+
+    try:
+        main_share = 86.0 if index_url else 94.0
+
+        def _on_main(done: int, total: int) -> None:
+            if progress_cb is None:
+                return
+            pct = (main_share * done / total) if total > 0 else 10.0
+            try:
+                progress_cb(min(main_share, pct), label)
+            except Exception:
+                pass
+
+        _download_file(
+            url,
+            main_file,
+            progress_cb=_on_main,
+            cancel_event=cancel_event,
+            timeout_s=300,
+        )
+
+        if index_url and idx_file is not None:
+            if _is_cancelled(cancel_event):
+                raise AiPackCancelled("Download cancelled.")
+            try:
+                _download_file(
+                    index_url,
+                    idx_file,
+                    progress_cb=lambda done, total: (
+                        progress_cb(
+                            main_share + (8.0 * done / total if total > 0 else 4.0),
+                            label,
+                        )
+                        if progress_cb is not None
+                        else None
+                    ),
+                    cancel_event=cancel_event,
+                    timeout_s=120,
+                )
+            except AiPackCancelled:
+                raise
+            except Exception as exc:
+                # Index files improve timbre subtly; never fail a voice if only the optional index hiccups.
+                logger.warning("Optional RVC index download skipped for %s: %s", cid, exc)
+                try:
+                    if idx_file.exists():
+                        idx_file.unlink()
+                except OSError:
+                    pass
+
+        if _is_cancelled(cancel_event):
+            raise AiPackCancelled("Download cancelled.")
+        if progress_cb is not None:
+            try:
+                progress_cb(96.0, label)
+            except Exception:
+                pass
+
+        entry = import_rvc_voice(main_file, display_name=label)
+        voice_dir = paths.ai_rvc_voices_dir() / entry["id"]
+        meta_file = voice_dir / "meta.json"
+        if meta_file.is_file():
+            meta = _read_json_dict(meta_file)
+            meta["catalog_id"] = cid
+            meta["source"] = url
+            _atomic_write_json(meta_file, meta)
+        entry["catalog_id"] = cid
+        if progress_cb is not None:
+            try:
+                progress_cb(100.0, label)
+            except Exception:
+                pass
+        return entry
+    finally:
+        try:
+            _rmtree(stage_dir)
+        except OSError:
+            pass
 
 
 def _find_rvc_entry(voice_id: str) -> Optional[dict]:

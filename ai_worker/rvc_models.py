@@ -131,18 +131,19 @@ def _wn_convt1d(*args: Any, **kwargs: Any) -> Any:
 # text encoder (ContentVec -> hidden states)
 # ----------------------------------------------------------------------
 class LayerNorm(nn.Module):
-    """Channel-last layer norm (``weight``/``bias`` keys match ``.pth``)."""
+    """Channel-last layer norm (``gamma``/``beta`` keys match VITS/RVC v2 ``.pth``)."""
 
     def __init__(self, channels: int, eps: float = 1e-5) -> None:
         super().__init__()
+        self.channels = channels
         self.eps = eps
-        self.weight = nn.Parameter(torch.ones(channels))
-        self.bias = nn.Parameter(torch.zeros(channels))
+        self.gamma = nn.Parameter(torch.ones(channels))
+        self.beta = nn.Parameter(torch.zeros(channels))
 
     def forward(self, x: Any) -> Any:
-        return F.layer_norm(
-            x.transpose(1, -1), (x.shape[1],), self.weight, self.bias, self.eps
-        ).transpose(1, -1)
+        x = x.transpose(1, -1)
+        x = F.layer_norm(x, (self.channels,), self.gamma, self.beta, self.eps)
+        return x.transpose(1, -1)
 
 
 class WN(nn.Module):
@@ -186,8 +187,11 @@ class WN(nn.Module):
         g_cond = self.cond_layer(g) if g is not None and self.gin_channels != 0 else None
         for i in range(self.n_layers):
             x_in = self.in_layers[i](x)
-            g_l = g_cond[:, i * 2 * h:(i + 1) * 2 * h, :] if g_cond is not None else 0.0
-            acts = torch.tanh(x_in[:, :h] + g_l) * torch.sigmoid(x_in[:, h:] + g_l)
+            if g_cond is not None:
+                in_act = x_in + g_cond[:, i * 2 * h:(i + 1) * 2 * h, :]
+            else:
+                in_act = x_in
+            acts = torch.tanh(in_act[:, :h, :]) * torch.sigmoid(in_act[:, h:, :])
             acts = self.drop(acts)
             res_skip = self.res_skip_layers[i](acts)
             if i < self.n_layers - 1:
@@ -217,10 +221,10 @@ class FFN(nn.Module):
 
 
 class MultiHeadAttention(nn.Module):
-    """Self attention with Shaw-style relative position embeddings."""
+    """Self attention with official VITS/RVC Shaw-style relative position embeddings."""
 
     def __init__(self, channels: int, out_channels: int, n_heads: int,
-                 p_dropout: float = 0.0, window_size: int = 4,
+                 p_dropout: float = 0.0, window_size: int = 10,
                  heads_share: bool = True) -> None:
         super().__init__()
         self.channels = channels
@@ -248,51 +252,56 @@ class MultiHeadAttention(nn.Module):
         for conv in (self.conv_q, self.conv_k, self.conv_v, self.conv_o):
             nn.init.xavier_uniform_(conv.weight)
 
-    def _rel(self, table: Any, heads: int) -> Any:
-        return table.expand(heads, -1, -1) if table.shape[0] == 1 else table
+    @staticmethod
+    def _get_relative_embeddings(relative_embeddings: Any, length: int, window_size: int) -> Any:
+        pad_length = max(length - (window_size + 1), 0)
+        slice_start = max((window_size + 1) - length, 0)
+        slice_end = slice_start + 2 * length - 1
+        if pad_length > 0:
+            padded = F.pad(relative_embeddings, (0, 0, pad_length, pad_length, 0, 0))
+        else:
+            padded = relative_embeddings
+        return padded[:, slice_start:slice_end]
+
+    @staticmethod
+    def _relative_position_to_absolute_position(x: Any) -> Any:
+        b, h, length, _ = x.size()
+        x = F.pad(x, (0, 1, 0, 0, 0, 0, 0, 0))
+        x_flat = x.view(b, h, length * 2 * length)
+        x_flat = F.pad(x_flat, (0, length - 1, 0, 0, 0, 0))
+        return x_flat.view(b, h, length + 1, 2 * length - 1)[:, :, :length, length - 1:]
+
+    @staticmethod
+    def _absolute_position_to_relative_position(x: Any) -> Any:
+        b, h, length, _ = x.size()
+        x = F.pad(x, (0, length - 1, 0, 0, 0, 0, 0, 0))
+        x_flat = x.view(b, h, length * length + length * (length - 1))
+        x_flat = F.pad(x_flat, (length, 0, 0, 0, 0, 0))
+        return x_flat.view(b, h, length, 2 * length)[:, :, :, 1:]
 
     def forward(self, x: Any, x_mask: Any) -> Any:
         b, _, t = x.shape
         h, kc = self.n_heads, self.k_channels
-        q = (self.conv_q(x) * x_mask).view(b, h, kc, t).transpose(2, 3)
-        k = (self.conv_k(x) * x_mask).view(b, h, kc, t).transpose(2, 3)
-        v = (self.conv_v(x) * x_mask).view(b, h, kc, t).transpose(2, 3)
+        q = self.conv_q(x).view(b, h, kc, t).transpose(2, 3)
+        k = self.conv_k(x).view(b, h, kc, t).transpose(2, 3)
+        v = self.conv_v(x).view(b, h, kc, t).transpose(2, 3)
 
-        scores = torch.matmul(q, k.transpose(2, 3)) / self.scale
-        rel_out = torch.zeros_like(v)
+        scores = torch.matmul(q / self.scale, k.transpose(-2, -1))
         if self.window_size is not None:
-            w = self.window_size
-            rel_k = self._rel(self.emb_rel_k, h)
-            rel_v = self._rel(self.emb_rel_v, h)
-            proj = torch.einsum("bhtc,hdc->bhtd", q, rel_k) / self.scale
-            bias = q.new_zeros(b, h, t, t)
-            for di in range(2 * w + 1):
-                d = di - w
-                if d >= 0:
-                    n = t - d
-                    bias[:, :, :n, d:] += proj[:, :, :n, di:di + 1]
-                else:
-                    n = t + d
-                    bias[:, :, -d:, :n] += proj[:, :, -d:, di:di + 1]
-            scores = scores + bias
+            key_rel = self._get_relative_embeddings(self.emb_rel_k, t, self.window_size)
+            rel_logits = torch.matmul(q / self.scale, key_rel.unsqueeze(0).transpose(-2, -1))
+            scores = scores + self._relative_position_to_absolute_position(rel_logits)
 
-        scores = scores.masked_fill(x_mask.unsqueeze(1) < 0.5, -1e4)
-        attn = self.drop(F.softmax(scores, dim=-1))
+        attn_mask = x_mask.unsqueeze(2) * x_mask.unsqueeze(-1)
+        scores = scores.masked_fill(attn_mask == 0, -1e4)
+        p_attn = self.drop(F.softmax(scores, dim=-1))
+        out = torch.matmul(p_attn, v)
 
         if self.window_size is not None:
-            w = self.window_size
-            rel_v = self._rel(self.emb_rel_v, h)
-            for di in range(2 * w + 1):
-                d = di - w
-                rv = rel_v[:, di].view(1, h, 1, kc)
-                if d >= 0:
-                    n = t - d
-                    rel_out[:, :, :n, :] += attn[:, :, :n, d:].unsqueeze(-1) * rv
-                else:
-                    n = t + d
-                    rel_out[:, :, -d:, :] += attn[:, :, -d:, :n].unsqueeze(-1) * rv
+            rel_weights = self._absolute_position_to_relative_position(p_attn)
+            val_rel = self._get_relative_embeddings(self.emb_rel_v, t, self.window_size)
+            out = out + torch.matmul(rel_weights, val_rel.unsqueeze(0))
 
-        out = torch.matmul(attn, v) + rel_out
         out = out.transpose(2, 3).contiguous().view(b, self.out_channels, t)
         return self.conv_o(out) * x_mask
 
@@ -300,7 +309,7 @@ class MultiHeadAttention(nn.Module):
 class Encoder(nn.Module):
     def __init__(self, hidden_channels: int, filter_channels: int, n_heads: int,
                  n_layers: int, kernel_size: int = 1, p_dropout: float = 0.0,
-                 window_size: int = 4) -> None:
+                 window_size: int = 10) -> None:
         super().__init__()
         self.drop = nn.Dropout(p_dropout)
         self.attn_layers = nn.ModuleList()
@@ -450,12 +459,13 @@ class SineGen(nn.Module):
                 f0 = F.interpolate(f0, scale_factor=int(upp), mode="nearest")
             f0 = f0[:, 0]
             uv = (f0 > self.voiced_threshold).to(f0.dtype)
-            noise = torch.randn_like(f0) * uv * self.noise_std
+            noise_amp = uv * self.noise_std + (1.0 - uv) * (self.sine_amp / 3.0)
+            noise = torch.randn_like(f0) * noise_amp
             phase = 2.0 * math.pi * torch.cumsum(f0 / self.samp_rate, dim=1)
             waves = []
             for i in range(self.dim):
                 waves.append(torch.sin(phase * (i + 1)) * (self.sine_amp / (i + 1)))
-            sine = torch.stack(waves, dim=-1) * uv.unsqueeze(-1)
+            sine = torch.stack(waves, dim=-1) * uv.unsqueeze(-1) + noise.unsqueeze(-1)
             dtype = self.l_linear.weight.dtype if hasattr(self, "l_linear") else sine.dtype
         return sine.to(dtype), uv.to(dtype), noise.to(dtype)
 
@@ -545,10 +555,14 @@ class Generator(nn.Module):
             ch = upsample_initial_channel // (2 ** (i + 1))
             for k, d in zip(resblock_kernel_sizes, resblock_dilation_sizes):
                 self.resblocks.append(block(ch, k, d))
-        self.conv_post = _wn_conv1d(ch, 1, 7, 1, padding=3)
+        self.conv_post = nn.Conv1d(ch, 1, 7, 1, padding=3, bias=False)
+        if gin_channels != 0:
+            self.cond = nn.Conv1d(gin_channels, upsample_initial_channel, 1)
 
     def forward(self, x: Any, g: Optional[Any] = None) -> Any:
         x = self.conv_pre(x)
+        if g is not None and hasattr(self, "cond"):
+            x = x + self.cond(g)
         for i in range(self.num_upsamples):
             x = F.leaky_relu(x, _LRELU_SLOPE)
             x = self.ups[i](x)
@@ -557,7 +571,7 @@ class Generator(nn.Module):
                 part = self.resblocks[i * self.num_kernels + j](x)
                 xs = part if xs is None else xs + part
             x = xs / self.num_kernels
-        x = self.conv_post(F.leaky_relu(x, _LRELU_SLOPE))
+        x = self.conv_post(F.leaky_relu(x))
         return torch.tanh(x)
 
     def remove_weight_norm(self) -> None:
@@ -591,7 +605,7 @@ class GeneratorNSF(Generator):
 
     def forward(self, x: Any, f0: Any, g: Optional[Any] = None) -> Any:
         har_source, _, _ = self.m_source(f0, self.upp)
-        har_source = har_source.unsqueeze(1)
+        har_source = har_source.transpose(1, 2)
         target = x.shape[-1] * self.upp
         if har_source.shape[-1] < target:
             har_source = F.pad(har_source, (0, target - har_source.shape[-1]))
@@ -599,6 +613,8 @@ class GeneratorNSF(Generator):
             har_source = har_source[..., :target]
 
         x = self.conv_pre(x)
+        if g is not None and hasattr(self, "cond"):
+            x = x + self.cond(g)
         for i in range(self.num_upsamples):
             x = F.leaky_relu(x, _LRELU_SLOPE)
             x = self.ups[i](x)
@@ -608,7 +624,7 @@ class GeneratorNSF(Generator):
                 part = self.resblocks[i * self.num_kernels + j](x)
                 xs = part if xs is None else xs + part
             x = xs / self.num_kernels
-        x = self.conv_post(F.leaky_relu(x, _LRELU_SLOPE))
+        x = self.conv_post(F.leaky_relu(x))
         return torch.tanh(x)
 
 

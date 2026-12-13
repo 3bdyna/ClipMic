@@ -228,7 +228,10 @@ class RvcRealtimeEngine:
                 raise RuntimeError(f"RVC checkpoint has no weights: {path}")
             meta = _checkpoint_meta(checkpoint)
             kwargs = dict(meta["kwargs"])
-            kwargs["sr"] = meta["sr"]
+            kwargs.pop("sr", None)
+            kwargs.pop("f0", None)
+            kwargs.pop("in_channels", None)
+            kwargs.pop("mean_only", None)
 
             g_key = "emb_g.weight"
             emb_shape = getattr(weight.get(g_key), "shape", None)
@@ -521,15 +524,15 @@ class RvcRealtimeEngine:
         torch = self._torch
         model = self._ensure_fcpe()
         audio = torch.from_numpy(np.ascontiguousarray(wav16, dtype=np.float32))
-        audio = audio.unsqueeze(0).to(self.device)
+        audio = audio.unsqueeze(0).unsqueeze(-1).to(self.device)
         with torch.inference_mode():
             try:
                 out = model.infer(
-                    audio, sr=MODEL_SR, decoder="viterbi",
-                    f0_min=_F0_MIN, f0_max=_F0_MAX, interp_uv=False,
+                    audio, sr=MODEL_SR, decoder_mode="local_argmax",
+                    threshold=0.006, f0_min=_F0_MIN, f0_max=_F0_MAX, interp_uv=False,
                 )
             except TypeError:
-                out = model.infer(audio, sr=MODEL_SR)
+                out = model.infer(audio.squeeze(-1), sr=MODEL_SR)
         if hasattr(out, "detach"):
             out = out.detach().float().cpu().numpy()
         f0 = np.asarray(out, dtype=np.float32).reshape(-1)

@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -48,7 +49,7 @@ import ai_runtime
 import paths
 from ai_voice_client import AiVoiceClient
 from hotkeys import ClipEntry, resolve_clip_path
-from i18n import is_rtl, ltr, t
+from i18n import get_lang, is_rtl, ltr, t
 
 _log = logging.getLogger("clipmic.voice_changer_ui")
 
@@ -212,6 +213,42 @@ class _VoiceImportWorker(QThread):
         self.done.emit(self._kind, entry, "")
 
 
+class _CommunityVoiceDownloadWorker(QThread):
+    """Downloads and imports a verified community RVC v2 voice off the GUI thread."""
+
+    progress = Signal(int, str)  # pct (0..100), voice label
+    done = Signal(str, object, str)  # catalog_id, entry dict, error
+    cancelled = Signal(str)  # catalog_id
+
+    def __init__(self, catalog_id: str, display_name: str = "", parent=None) -> None:
+        super().__init__(parent)
+        self._catalog_id = str(catalog_id or "")
+        self._display_name = str(display_name or "")
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def run(self) -> None:  # pragma: no cover - network I/O
+        try:
+            entry = ai_runtime.download_community_rvc_voice(
+                self._catalog_id,
+                display_name=self._display_name or None,
+                progress_cb=lambda pct, label: self.progress.emit(
+                    max(0, min(100, int(round(float(pct))))), str(label or "")
+                ),
+                cancel_event=self._cancel,
+            )
+        except ai_runtime.AiPackCancelled:
+            self.cancelled.emit(self._catalog_id)
+            return
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("Community voice download failed (%s): %s", self._catalog_id, exc)
+            self.done.emit(self._catalog_id, None, str(exc))
+            return
+        self.done.emit(self._catalog_id, entry, "")
+
+
 class _LiveStartWorker(QThread):
     """Loads the selected engine and starts live streaming without freezing the UI."""
 
@@ -364,6 +401,9 @@ class VoiceChangerWidget(QWidget):
         self._install_worker: Optional[_AiInstallWorker] = None
         self._uninstall_worker: Optional[_AiUninstallWorker] = None
         self._import_worker: Optional[_VoiceImportWorker] = None
+        self._catalog_worker: Optional[_CommunityVoiceDownloadWorker] = None
+        self._catalog_downloading_name = ""
+        self._catalog_category = "all"
         self._live_worker: Optional[_LiveStartWorker] = None
         self._apo_status: dict = {}
         self._live_active = False
@@ -619,6 +659,10 @@ class VoiceChangerWidget(QWidget):
         lay.setContentsMargins(12, 10, 12, 10)
         lay.setSpacing(8)
 
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(6)
+
         seg = QFrame()
         seg.setObjectName("SegmentedControl")
         seg_lay = QHBoxLayout(seg)
@@ -639,7 +683,37 @@ class VoiceChangerWidget(QWidget):
         self._mode_clone_btn.clicked.connect(lambda: self._set_mode_page(1))
         seg_lay.addWidget(self._mode_pro_btn, 1)
         seg_lay.addWidget(self._mode_clone_btn, 1)
-        lay.addWidget(seg)
+
+        self._tips_btn = QPushButton()
+        self._tips_btn.setObjectName("ExportCard")
+        self._tips_btn.setCheckable(True)
+        self._tips_btn.setMinimumHeight(32)
+        self._tips_btn.setMaximumWidth(96)
+        self._tips_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._tips_btn.toggled.connect(self._on_tips_toggled)
+
+        top_row.addWidget(seg, 1)
+        top_row.addWidget(self._tips_btn)
+        lay.addLayout(top_row)
+
+        self._tips_panel = QFrame()
+        self._tips_panel.setObjectName("TipsPanel")
+        self._tips_panel.setStyleSheet(
+            "QFrame#TipsPanel { background-color: #16181c; border: 1px solid #262930;"
+            " border-radius: 6px; }"
+        )
+        tips_lay = QVBoxLayout(self._tips_panel)
+        tips_lay.setContentsMargins(10, 8, 10, 8)
+        tips_lay.setSpacing(0)
+        self._tips_lbl = QLabel()
+        self._tips_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self._tips_lbl.setWordWrap(True)
+        self._tips_lbl.setStyleSheet(
+            f"color: #cbd5e1; font-size: 11px; line-height: 1.45; background: transparent;"
+        )
+        tips_lay.addWidget(self._tips_lbl)
+        self._tips_panel.setVisible(False)
+        lay.addWidget(self._tips_panel)
 
         self._mode_stack = QStackedWidget()
         self._mode_stack.addWidget(self._build_pro_page())
@@ -659,11 +733,98 @@ class VoiceChangerWidget(QWidget):
         self._rvc_drop.files_dropped.connect(lambda files: self._import_voice_files(files, "rvc"))
         lay.addWidget(self._rvc_drop)
 
+        pro_btns = QHBoxLayout()
+        pro_btns.setContentsMargins(0, 0, 0, 0)
+        pro_btns.setSpacing(6)
         self._rvc_import_btn = QPushButton()
         self._rvc_import_btn.setIcon(_icon("upload", _TEXT, 13))
         self._rvc_import_btn.setIconSize(QSize(13, 13))
         self._rvc_import_btn.clicked.connect(lambda: self._browse_import("rvc"))
-        lay.addWidget(self._rvc_import_btn)
+
+        self._catalog_toggle_btn = QPushButton()
+        self._catalog_toggle_btn.setObjectName("Accent")
+        self._catalog_toggle_btn.setCheckable(True)
+        self._catalog_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._catalog_toggle_btn.toggled.connect(self._on_catalog_toggled)
+
+        pro_btns.addWidget(self._rvc_import_btn, 1)
+        pro_btns.addWidget(self._catalog_toggle_btn, 1)
+        lay.addLayout(pro_btns)
+
+        self._catalog_panel = QFrame()
+        self._catalog_panel.setObjectName("CatalogPanel")
+        self._catalog_panel.setStyleSheet(
+            "QFrame#CatalogPanel { background-color: #16181c; border: 1px solid #262930;"
+            " border-radius: 6px; }"
+        )
+        cat_lay = QVBoxLayout(self._catalog_panel)
+        cat_lay.setContentsMargins(8, 8, 8, 8)
+        cat_lay.setSpacing(6)
+
+        cat_pills = QHBoxLayout()
+        cat_pills.setContentsMargins(0, 0, 0, 0)
+        cat_pills.setSpacing(4)
+        self._catalog_cat_btns: dict[str, QPushButton] = {}
+        for cat_key in ("all", "arab_stars", "arab_creators", "characters"):
+            btn = QPushButton()
+            btn.setObjectName("BufPresetBtn")
+            btn.setCheckable(True)
+            btn.setChecked(cat_key == "all")
+            btn.setMinimumHeight(24)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _=False, ck=cat_key: self._set_catalog_category(ck))
+            self._catalog_cat_btns[cat_key] = btn
+            cat_pills.addWidget(btn)
+        cat_pills.addStretch(1)
+        cat_lay.addLayout(cat_pills)
+
+        self._catalog_search = QLineEdit()
+        self._catalog_search.setClearButtonEnabled(True)
+        self._catalog_search.setMinimumHeight(26)
+        self._catalog_search.textChanged.connect(lambda _txt: self._rebuild_catalog_rows())
+        cat_lay.addWidget(self._catalog_search)
+
+        self._catalog_prog_wrap = QWidget()
+        prog_lay = QHBoxLayout(self._catalog_prog_wrap)
+        prog_lay.setContentsMargins(0, 0, 0, 0)
+        prog_lay.setSpacing(6)
+        self._catalog_prog_lbl = _muted_label(size=11)
+        self._catalog_prog = QProgressBar()
+        self._catalog_prog.setRange(0, 100)
+        self._catalog_prog.setValue(0)
+        self._catalog_prog.setTextVisible(True)
+        self._catalog_prog.setFixedHeight(16)
+        self._catalog_cancel_btn = QPushButton()
+        self._catalog_cancel_btn.setObjectName("Danger")
+        self._catalog_cancel_btn.setMinimumHeight(24)
+        self._catalog_cancel_btn.clicked.connect(self._on_catalog_cancel)
+        prog_lay.addWidget(self._catalog_prog_lbl)
+        prog_lay.addWidget(self._catalog_prog, 1)
+        prog_lay.addWidget(self._catalog_cancel_btn)
+        self._catalog_prog_wrap.setVisible(False)
+        cat_lay.addWidget(self._catalog_prog_wrap)
+
+        self._catalog_scroll = QScrollArea()
+        self._catalog_scroll.setWidgetResizable(True)
+        self._catalog_scroll.setMinimumHeight(140)
+        self._catalog_scroll.setMaximumHeight(230)
+        self._catalog_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        cat_host = QWidget()
+        self._catalog_list_lay = QVBoxLayout(cat_host)
+        self._catalog_list_lay.setContentsMargins(0, 0, 4, 0)
+        self._catalog_list_lay.setSpacing(5)
+        self._catalog_list_lay.addStretch(1)
+        self._catalog_scroll.setWidget(cat_host)
+        cat_lay.addWidget(self._catalog_scroll)
+
+        self._catalog_empty = QLabel()
+        self._catalog_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._catalog_empty.setStyleSheet(f"color: {_MUTED}; font-size: 11px; background: transparent;")
+        self._catalog_empty.setVisible(False)
+        cat_lay.addWidget(self._catalog_empty)
+
+        self._catalog_panel.setVisible(False)
+        lay.addWidget(self._catalog_panel)
 
         self._rvc_scroll = QScrollArea()
         self._rvc_scroll.setWidgetResizable(True)
@@ -1329,7 +1490,171 @@ class VoiceChangerWidget(QWidget):
         self._clone_refs = self._safe_list(ai_runtime.list_clone_refs)
         self._rebuild_rvc_rows()
         self._rebuild_clone_rows()
+        self._rebuild_catalog_rows()
         self.refresh_clips()
+
+    # ------------------------------------------------------------------
+    # tips & 1-click community RVC catalog
+    # ------------------------------------------------------------------
+    def _on_tips_toggled(self, checked: bool) -> None:
+        self._tips_panel.setVisible(bool(checked))
+
+    def _on_catalog_toggled(self, checked: bool) -> None:
+        self._catalog_panel.setVisible(bool(checked))
+        if checked:
+            self._rebuild_catalog_rows()
+
+    def _set_catalog_category(self, cat_key: str) -> None:
+        self._catalog_category = str(cat_key or "all")
+        for key, btn in self._catalog_cat_btns.items():
+            btn.blockSignals(True)
+            btn.setChecked(key == self._catalog_category)
+            btn.blockSignals(False)
+        self._rebuild_catalog_rows()
+
+    def _format_catalog_name(self, item: dict) -> str:
+        en = str(item.get("name_en") or "")
+        ar = str(item.get("name_ar") or "")
+        if get_lang() == "ar":
+            return f"{ar} · {en}" if (ar and en and ar != en) else (ar or en)
+        if item.get("category") in ("arab_stars", "arab_creators") and ar and ar != en:
+            return f"{en} · {ar}"
+        return en or ar
+
+    def _rebuild_catalog_rows(self) -> None:
+        if not hasattr(self, "_catalog_list_lay"):
+            return
+        self._clear_list_layout(self._catalog_list_lay)
+        items = self._safe_list(ai_runtime.list_community_rvc_voices)
+        query = self._catalog_search.text().strip().casefold()
+        cat = self._catalog_category
+        busy = self._catalog_worker is not None and self._catalog_worker.isRunning()
+        shown = 0
+        for item in items:
+            if cat != "all" and item.get("category") != cat:
+                continue
+            if query:
+                hay = f"{item.get('name_en', '')} {item.get('name_ar', '')} {item.get('id', '')}".casefold()
+                if query not in hay:
+                    continue
+            self._catalog_list_lay.insertWidget(
+                self._catalog_list_lay.count() - 1,
+                self._build_catalog_row(item, busy=busy),
+            )
+            shown += 1
+        self._catalog_empty.setVisible(shown == 0)
+        self._catalog_scroll.setVisible(shown > 0)
+
+    def _build_catalog_row(self, item: dict, *, busy: bool) -> QWidget:
+        row = QFrame()
+        row.setObjectName("CatalogRow")
+        installed = bool(item.get("installed"))
+        if installed:
+            row.setStyleSheet(
+                "QFrame#CatalogRow { background-color: #131c17; border: 1px solid #264231;"
+                " border-radius: 6px; }"
+            )
+        else:
+            row.setStyleSheet(
+                "QFrame#CatalogRow { background-color: #202226; border: 1px solid #191b1e;"
+                " border-radius: 6px; }"
+            )
+        lay = QHBoxLayout(row)
+        lay.setContentsMargins(9, 5, 7, 5)
+        lay.setSpacing(6)
+
+        info = QVBoxLayout()
+        info.setContentsMargins(0, 0, 0, 0)
+        info.setSpacing(1)
+        display = self._format_catalog_name(item)
+        name_lbl = QLabel(display)
+        name_lbl.setAlignment(_align())
+        name_lbl.setWordWrap(True)
+        name_lbl.setStyleSheet(f"color: {_TEXT}; font-size: 12px; font-weight: 700; background: transparent;")
+        meta_lbl = QLabel(ltr(t("ai.pro_meta", size=f"~{int(item.get('approx_mb') or 0)}")))
+        meta_lbl.setAlignment(_align())
+        meta_lbl.setStyleSheet(
+            f"color: {_MUTED}; font-family: {_MONO_FONT}; font-size: 10px; background: transparent;"
+        )
+        info.addWidget(name_lbl)
+        info.addWidget(meta_lbl)
+
+        cid = str(item.get("id") or "")
+        installed_id = str(item.get("installed_id") or "")
+        action_btn = QPushButton(t("ai.catalog_apply") if installed else t("ai.catalog_dl_apply"))
+        action_btn.setObjectName("ExportCard" if installed else "Accent")
+        action_btn.setMinimumHeight(25)
+        action_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        if installed:
+            action_btn.clicked.connect(
+                lambda _=False, vid=installed_id: self._select_voice(vid, "rvc")
+            )
+        else:
+            action_btn.setEnabled(not busy)
+            preferred_name = (
+                str(item.get("name_ar") or item.get("name_en") or cid)
+                if get_lang() == "ar"
+                else str(item.get("name_en") or cid)
+            )
+            action_btn.clicked.connect(
+                lambda _=False, cat_id=cid, dname=preferred_name: self._start_catalog_download(
+                    cat_id, dname
+                )
+            )
+
+        lay.addLayout(info, 1)
+        lay.addWidget(action_btn)
+        return row
+
+    def _start_catalog_download(self, catalog_id: str, display_name: str) -> None:
+        if self._catalog_worker is not None and self._catalog_worker.isRunning():
+            return
+        self._catalog_downloading_name = display_name
+        self._catalog_prog.setValue(0)
+        self._catalog_prog_lbl.setText(t("ai.catalog_downloading", name=display_name))
+        self._catalog_prog_wrap.setVisible(True)
+        worker = _CommunityVoiceDownloadWorker(catalog_id, display_name=display_name, parent=self)
+        worker.progress.connect(self._on_catalog_progress)
+        worker.done.connect(self._on_catalog_done)
+        worker.cancelled.connect(self._on_catalog_cancelled)
+        self._catalog_worker = worker
+        self._rebuild_catalog_rows()
+        worker.start()
+
+    def _on_catalog_progress(self, pct: int, label: str) -> None:
+        self._catalog_prog.setValue(max(0, min(100, int(pct))))
+        if label:
+            self._catalog_prog_lbl.setText(t("ai.catalog_downloading", name=label))
+
+    def _on_catalog_cancel(self) -> None:
+        if self._catalog_worker is not None and self._catalog_worker.isRunning():
+            self._catalog_worker.cancel()
+
+    def _on_catalog_cancelled(self, _catalog_id: str) -> None:
+        self._catalog_worker = None
+        self._catalog_prog_wrap.setVisible(False)
+        self._rebuild_catalog_rows()
+        self.status_toast.emit(t("ai.catalog_cancelled"))
+
+    def _on_catalog_done(self, _catalog_id: str, entry: object, error: str) -> None:
+        name = self._catalog_downloading_name
+        self._catalog_worker = None
+        self._catalog_prog_wrap.setVisible(False)
+        if error or not isinstance(entry, dict):
+            self._rebuild_catalog_rows()
+            if not self._shutting_down:
+                QMessageBox.warning(
+                    self,
+                    t("ai.catalog_err_title"),
+                    t("ai.catalog_err_body", name=name, err=error or "Unknown error"),
+                )
+            return
+        self._reload_voice_lists()
+        entry_id = str(entry.get("id") or "")
+        entry_name = str(entry.get("name") or name)
+        if entry_id:
+            self._select_voice(entry_id, "rvc")
+        self.status_toast.emit(t("ai.catalog_applied_toast", name=entry_name))
 
     @staticmethod
     def _safe_list(loader) -> list[dict]:
@@ -1819,8 +2144,21 @@ class VoiceChangerWidget(QWidget):
 
         self._mode_pro_btn.setText(t("ai.mode_pro"))
         self._mode_clone_btn.setText(t("ai.mode_clone"))
+        self._tips_btn.setText(t("ai.tips_btn"))
+        self._tips_btn.setToolTip(t("ai.tips_tooltip"))
+        self._tips_lbl.setText(t("ai.tips_body"))
+        self._tips_lbl.setAlignment(_align())
         self._rvc_drop.set_hint(t("ai.pro_drop_hint"))
         self._rvc_import_btn.setText(t("ai.pro_import_btn"))
+        self._catalog_toggle_btn.setText(
+            t("ai.catalog_btn", count=len(ai_runtime.COMMUNITY_RVC_VOICES))
+        )
+        self._catalog_toggle_btn.setToolTip(t("ai.catalog_btn_tooltip"))
+        for cat_key, btn in self._catalog_cat_btns.items():
+            btn.setText(t(f"ai.catalog_cat_{cat_key}"))
+        self._catalog_search.setPlaceholderText(t("ai.catalog_search_ph"))
+        self._catalog_cancel_btn.setText(t("ai.common_cancel"))
+        self._catalog_empty.setText(t("ai.catalog_empty"))
         self._rvc_empty.setText(t("ai.pro_empty"))
         self._clone_drop.set_hint(t("ai.clone_drop_hint"))
         self._clone_upload_btn.setText(t("ai.clone_upload_btn"))
@@ -1869,6 +2207,7 @@ class VoiceChangerWidget(QWidget):
         self._render_telemetry()
         self._rebuild_rvc_rows()
         self._rebuild_clone_rows()
+        self._rebuild_catalog_rows()
         self._refresh_clip_combo(self._clip_combo)
         self._refresh_clip_combo(self._clone_source_combo)
 
@@ -1914,6 +2253,12 @@ class VoiceChangerWidget(QWidget):
         if imports is not None and imports.isRunning():
             imports.wait(1500)
         self._import_worker = None
+
+        cat_dl = self._catalog_worker
+        if cat_dl is not None and cat_dl.isRunning():
+            cat_dl.cancel()
+            cat_dl.wait(2000)
+        self._catalog_worker = None
 
         gpu = self._gpu_worker
         if gpu is not None and gpu.isRunning():

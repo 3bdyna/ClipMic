@@ -1004,11 +1004,79 @@ class TestVoiceChangerUiSmoke(unittest.TestCase):
             # banner state must survive a language switch
             widget.refresh_apo_status({"dry_tap_ready": True})
             self.assertTrue(widget._apo_banner.isHidden())
+
+            # Tips drawer toggles cleanly
+            self.assertTrue(widget._tips_panel.isHidden())
+            widget._tips_btn.setChecked(True)
+            self.assertFalse(widget._tips_panel.isHidden())
+            self.assertIn("8–15", widget._tips_lbl.text())
+            widget._tips_btn.setChecked(False)
+            self.assertTrue(widget._tips_panel.isHidden())
+
+            # Community RVC catalog drawer opens, filters, and translates cleanly
+            self.assertTrue(widget._catalog_panel.isHidden())
+            widget._catalog_toggle_btn.setChecked(True)
+            self.assertFalse(widget._catalog_panel.isHidden())
+            self.assertGreaterEqual(widget._catalog_list_lay.count(), 20)
+            widget._set_catalog_category("arab_stars")
+            self.assertGreaterEqual(widget._catalog_list_lay.count(), 10)
+            widget._catalog_search.setText("Amr Diab")
+            self.assertEqual(widget._catalog_list_lay.count(), 2)  # 1 row + stretch
         finally:
             widget.shutdown()
 
         self.assertTrue(widget._shutting_down, "shutdown() must latch the shutting-down flag")
         self.assertIsNone(widget._client)
+
+    def test_community_rvc_catalog_urls_and_download_reuse(self) -> None:
+        self.assertGreaterEqual(len(ai_runtime.COMMUNITY_RVC_VOICES), 20)
+        seen_ids: set[str] = set()
+        for item in ai_runtime.COMMUNITY_RVC_VOICES:
+            cid = item["id"]
+            self.assertNotIn(cid, seen_ids)
+            seen_ids.add(cid)
+            self.assertTrue(item["name_en"].strip())
+            self.assertTrue(item["name_ar"].strip())
+            self.assertEqual(ai_runtime._validate_download_url(item["url"]), item["url"])
+            if item.get("index_url"):
+                self.assertEqual(
+                    ai_runtime._validate_download_url(item["index_url"]), item["index_url"]
+                )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            voices_dir = tmp / "voices"
+            temp_dir = tmp / "temp"
+            voices_dir.mkdir()
+            temp_dir.mkdir()
+            downloads: list[str] = []
+
+            def _fake_download(url, dst_path, **kwargs):
+                downloads.append(url)
+                p = Path(dst_path)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"FAKE_PTH_DATA" * 4096)
+                return p
+
+            with (
+                mock.patch.object(paths, "ai_rvc_voices_dir", lambda: voices_dir),
+                mock.patch.object(ai_runtime, "_ai_temp_dir", lambda: temp_dir),
+                mock.patch.object(ai_runtime, "_download_file", side_effect=_fake_download),
+            ):
+                entry = ai_runtime.download_community_rvc_voice("spongebob")
+                self.assertEqual(entry["catalog_id"], "spongebob")
+                self.assertTrue(Path(entry["pth_path"]).is_file())
+                self.assertEqual(len(downloads), 1)
+
+                catalog = ai_runtime.list_community_rvc_voices()
+                sb = next(c for c in catalog if c["id"] == "spongebob")
+                self.assertTrue(sb["installed"])
+                self.assertEqual(sb["installed_id"], entry["id"])
+
+                # Second call reuses the already-installed copy without re-downloading.
+                reused = ai_runtime.download_community_rvc_voice("spongebob")
+                self.assertEqual(reused["id"], entry["id"])
+                self.assertEqual(len(downloads), 1)
 
 
 if __name__ == "__main__":  # pragma: no cover

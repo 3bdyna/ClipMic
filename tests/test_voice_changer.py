@@ -422,7 +422,7 @@ class TestAiConfigAndRuntime(unittest.TestCase):
         self.assertEqual(mid_p["preset"], "balanced")
         self.assertEqual(high_p["preset"], "high")
         self.assertEqual(low_p["f0_method"], "fcpe")
-        self.assertEqual(mid_p["f0_method"], "fcpe")
+        self.assertEqual(mid_p["f0_method"], "rmvpe")
         self.assertEqual(high_p["f0_method"], "rmvpe")
         self.assertGreater(low_p["rvc_block_ms"], mid_p["rvc_block_ms"])
         self.assertGreater(mid_p["rvc_block_ms"], high_p["rvc_block_ms"])
@@ -1055,7 +1055,11 @@ class TestVoiceChangerUiSmoke(unittest.TestCase):
                 downloads.append(url)
                 p = Path(dst_path)
                 p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_bytes(b"FAKE_PTH_DATA" * 4096)
+                if p.suffix.lower() == ".zip":
+                    with zipfile.ZipFile(p, "w") as zf:
+                        zf.writestr("voice/model.pth", b"FAKE_PTH_DATA" * 4096)
+                else:
+                    p.write_bytes(b"FAKE_PTH_DATA" * 4096)
                 return p
 
             with (
@@ -1077,6 +1081,134 @@ class TestVoiceChangerUiSmoke(unittest.TestCase):
                 reused = ai_runtime.download_community_rvc_voice("spongebob")
                 self.assertEqual(reused["id"], entry["id"])
                 self.assertEqual(len(downloads), 1)
+
+                # Non-ASCII display name still stores under the clean catalog_id folder slug.
+                ar_entry = ai_runtime.download_community_rvc_voice(
+                    "amr_diab", display_name="عمرو دياب"
+                )
+                self.assertEqual(ar_entry["id"], "amr_diab")
+                self.assertEqual(ar_entry["name"], "عمرو دياب")
+
+    def test_rvc_hpf_and_streaming_window_alignment(self) -> None:
+        from ai_worker.rvc_engine import (
+            MODEL_SR,
+            RvcRealtimeEngine,
+            _CONTENTVEC_HOP_16K,
+            _build_hpf_sos,
+            _sosfilt_cascade,
+        )
+
+        # 55 Hz 5th-order Butterworth HPF must suppress 25 Hz rumble and pass 220 Hz voice.
+        sos = _build_hpf_sos()
+        t_axis = np.arange(MODEL_SR, dtype=np.float64) / float(MODEL_SR)
+        rumble = np.sin(2.0 * np.pi * 25.0 * t_axis).astype(np.float32)
+        voice = np.sin(2.0 * np.pi * 220.0 * t_axis).astype(np.float32)
+        y_rumble, _ = _sosfilt_cascade(sos, rumble)
+        y_voice, _ = _sosfilt_cascade(sos, voice)
+        # Measure steady-state tail (skip initial transient).
+        rms_rumble = float(np.sqrt(np.mean(y_rumble[4000:] ** 2)))
+        rms_voice = float(np.sqrt(np.mean(y_voice[4000:] ** 2)))
+        self.assertLess(rms_rumble, 0.05)
+        self.assertGreater(rms_voice, 0.65)
+
+        # Streaming window must stay aligned to ContentVec's 320-sample (20 ms) stride.
+        eng = RvcRealtimeEngine(Path("."), device="cpu", fp16=False)
+        eng.update_params({"block_ms": 120.0, "extra_time_s": 0.50})
+        win = eng._streaming_window_samples(1200)
+        self.assertEqual(win % _CONTENTVEC_HOP_16K, 0)
+        self.assertGreaterEqual(win, int(MODEL_SR * 0.68))
+        dec_frames = eng._streaming_decode_frames(5760 + 1200)
+        self.assertGreaterEqual(dec_frames, 26)
+        self.assertLess(dec_frames, win // 160)
+
+    def test_clone_prep_audio_cut_and_mute_helpers(self) -> None:
+        import clone_prep_dialog as cpd
+
+        sr = 22050
+        t_axis = np.arange(sr * 10, dtype=np.float32) / float(sr)
+        sig = (0.5 * np.sin(2.0 * np.pi * 220.0 * t_axis)).astype(np.float32)
+
+        # Overlapping & out-of-range mute spans merge and clamp to [1.0, 9.0]
+        merged = cpd.merge_mute_regions([(0.0, 2.0), (4.0, 5.5), (5.0, 6.0), (8.5, 12.0)], 1.0, 9.0)
+        self.assertEqual(merged, [(1.0, 2.0), (4.0, 6.0), (8.5, 9.0)])
+
+        eff_cut = cpd.compute_effective_duration_s(1.0, 9.0, merged, remove_muted=True)
+        eff_sil = cpd.compute_effective_duration_s(1.0, 9.0, merged, remove_muted=False)
+        self.assertAlmostEqual(eff_cut, 4.5, places=3)
+        self.assertAlmostEqual(eff_sil, 8.0, places=3)
+
+        # Mode 1: Cut out muted parts seamlessly
+        out_cut = cpd.render_clone_audio(sig, sr, 1.0, 9.0, [(3.0, 5.0)], remove_muted=True, fade_ms=15.0)
+        self.assertEqual(out_cut.dtype, np.float32)
+        self.assertEqual(out_cut.ndim, 1)
+        # 8 s trimmed - 2 s cut - 0.015 s crossfade overlap = ~5.985 s
+        self.assertAlmostEqual(out_cut.size / float(sr), 5.985, delta=0.03)
+        self.assertFalse(np.isnan(out_cut).any())
+
+        # Mode 2: Silence muted parts in-place without changing duration
+        out_sil = cpd.render_clone_audio(sig, sr, 1.0, 9.0, [(3.0, 5.0)], remove_muted=False, fade_ms=15.0)
+        self.assertAlmostEqual(out_sil.size / float(sr), 8.0, delta=0.01)
+        # Middle of muted span [2.0s..4.0s inside the [1..9] slice] must be pure silence
+        mid_muted = out_sil[int(2.2 * sr) : int(3.8 * sr)]
+        self.assertLess(float(np.max(np.abs(mid_muted))), 1e-6)
+        # Unmuted speech must remain intact
+        unmuted_part = out_sil[int(0.5 * sr) : int(1.5 * sr)]
+        self.assertGreater(float(np.max(np.abs(unmuted_part))), 0.4)
+
+        # Entirely muted selection returns empty audio cleanly
+        empty = cpd.render_clone_audio(sig, sr, 1.0, 5.0, [(0.0, 10.0)], remove_muted=True)
+        self.assertEqual(empty.size, 0)
+
+    def test_clone_prep_dialog_waveform_and_export_smoke(self) -> None:
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        import clone_prep_dialog as cpd
+        import effects
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            src_wav = tmp / "sample_voice.wav"
+            sr = 22050
+            t_axis = np.arange(sr * 12, dtype=np.float32) / float(sr)
+            sig = (0.4 * np.sin(2.0 * np.pi * 180.0 * t_axis)).astype(np.float32)
+            effects.write_wav(src_wav, sig, sr)
+
+            with mock.patch.object(paths, "temp_dir", lambda: tmp):
+                dlg = cpd.ClonePrepDialog(src_wav, injector=None, default_name="My Voice")
+                try:
+                    # Wait for background FFmpeg decode (up to 5 s)
+                    deadline = time.monotonic() + 5.0
+                    while not dlg._ready and time.monotonic() < deadline:
+                        app.processEvents()
+                        time.sleep(0.02)
+                    self.assertTrue(dlg._ready, "ClonePrepDialog should decode test WAV")
+                    s, e = dlg._waveform.trim_range()
+                    self.assertAlmostEqual(s, 0.0, places=2)
+                    self.assertAlmostEqual(e, 12.0, places=1)
+                    # Add two mute regions, verify effective duration and undo history
+                    dlg._waveform.add_mute_region(2.0, 4.0)
+                    self.assertAlmostEqual(dlg._eff_dur, 10.0, delta=0.1)
+                    self.assertNotIn("ss", dlg._dur_badge.text())
+                    dlg._waveform.add_mute_region(3.5, 5.0)  # overlaps & merges -> [2.0, 5.0]
+                    self.assertAlmostEqual(dlg._eff_dur, 9.0, delta=0.1)
+                    dlg._waveform.undo_mute()  # restores exact pre-merge [2.0, 4.0]!
+                    self.assertEqual(dlg._waveform.mute_regions(), [(2.0, 4.0)])
+                    self.assertAlmostEqual(dlg._eff_dur, 10.0, delta=0.1)
+
+                    # Export cleaned WAV via _on_use
+                    dlg._on_use()
+                    self.assertIsNotNone(dlg.result_wav)
+                    self.assertTrue(dlg.result_wav.is_file())
+                    self.assertEqual(dlg.result_name, "My Voice")
+                    out_audio, out_sr = effects.read_wav(dlg.result_wav)
+                    self.assertEqual(out_sr, 22050)
+                    self.assertAlmostEqual(len(out_audio) / float(out_sr), 9.985, delta=0.1)
+                finally:
+                    dlg.close()
+                    app.processEvents()
 
 
 if __name__ == "__main__":  # pragma: no cover

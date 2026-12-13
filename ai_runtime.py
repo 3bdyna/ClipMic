@@ -191,16 +191,16 @@ _PRESET_PARAMS: dict[str, dict[str, object]] = {
         "fp16": True,
         "f0_method": "fcpe",
         "rvc_block_ms": 150,
-        "rvc_extra_time_s": 0.30,
+        "rvc_extra_time_s": 0.40,
         "seedvc_block_ms": 480,
         "seedvc_extra_time_s": 0.50,
         "diffusion_steps": 4,
     },
     "balanced": {
         "fp16": True,
-        "f0_method": "fcpe",
+        "f0_method": "rmvpe",
         "rvc_block_ms": 120,
-        "rvc_extra_time_s": 0.35,
+        "rvc_extra_time_s": 0.50,
         "seedvc_block_ms": 480,
         "seedvc_extra_time_s": 0.50,
         "diffusion_steps": 6,
@@ -209,7 +209,7 @@ _PRESET_PARAMS: dict[str, dict[str, object]] = {
         "fp16": True,
         "f0_method": "rmvpe",
         "rvc_block_ms": 100,
-        "rvc_extra_time_s": 0.40,
+        "rvc_extra_time_s": 0.60,
         "seedvc_block_ms": 420,
         "seedvc_extra_time_s": 0.60,
         "diffusion_steps": 8,
@@ -2372,7 +2372,7 @@ def download_community_rvc_voice(
             except Exception:
                 pass
 
-        entry = import_rvc_voice(main_file, display_name=label)
+        entry = import_rvc_voice(main_file, display_name=label, id_hint=cid)
         voice_dir = paths.ai_rvc_voices_dir() / entry["id"]
         meta_file = voice_dir / "meta.json"
         if meta_file.is_file():
@@ -2423,7 +2423,11 @@ def _zip_pick_members(zf: zipfile.ZipFile) -> tuple[zipfile.ZipInfo, Optional[zi
     return pth_members[0], (index_members[0] if index_members else None)
 
 
-def import_rvc_voice(src_path: str | Path, display_name: Optional[str] = None) -> dict:
+def import_rvc_voice(
+    src_path: str | Path,
+    display_name: Optional[str] = None,
+    id_hint: Optional[str] = None,
+) -> dict:
     """Import an RVC ``.pth`` model (plus sibling ``.index``) or an RVC ``.zip`` pack."""
     src = Path(src_path)
     if not src.is_file():
@@ -2432,7 +2436,7 @@ def import_rvc_voice(src_path: str | Path, display_name: Optional[str] = None) -
     if suffix not in (".pth", ".zip"):
         raise ValueError("Unsupported RVC voice file. Choose a .pth model or a .zip pack.")
     name = _clean_display_name(display_name or src.stem, src.stem or "voice")
-    voice_dir = _unique_child_dir(paths.ai_rvc_voices_dir(), _sanitize_voice_id(name))
+    voice_dir = _unique_child_dir(paths.ai_rvc_voices_dir(), _sanitize_voice_id(id_hint or name))
     dest_pth = voice_dir / "model.pth"
     dest_index: Optional[Path] = None
     source_note = str(src)

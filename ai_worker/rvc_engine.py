@@ -36,6 +36,72 @@ _F0_MIN = 50.0
 _F0_MAX = 1100.0
 _WINDOW_S = 4.0
 _WINDOW_OVERLAP_S = 0.5
+_RIGHT_LOOKAHEAD_S = 0.040  # 40 ms right-side context eliminates edge muffling
+_HPF_CUTOFF_HZ = 55.0       # Official RVC 5th-order Butterworth HPF clears mic rumble/plosives
+_CONTENTVEC_HOP_16K = 320   # 20 ms at 16 kHz (ContentVec CNN stride)
+
+# Precomputed 5th-order Butterworth high-pass SOS (55 Hz @ 16 kHz) so the
+# filter works identically even in minimal environments without SciPy.
+_HPF_SOS_16K_FALLBACK = np.array(
+    [
+        [0.9656557593657018, -0.9656557593657018, 0.0, 1.0, -0.9786314832265903, 0.0],
+        [1.0, -2.0, 1.0, 1.0, -1.965197294984245, 0.9656557595075653],
+        [1.0, -2.0, 1.0, 1.0, -1.9862775673806095, 0.9867409497597911],
+    ],
+    dtype=np.float64,
+)
+
+
+def _build_hpf_sos() -> np.ndarray:
+    try:
+        from scipy.signal import butter  # type: ignore
+
+        return np.asarray(
+            butter(5, _HPF_CUTOFF_HZ, btype="high", fs=float(MODEL_SR), output="sos"),
+            dtype=np.float64,
+        )
+    except Exception:
+        return _HPF_SOS_16K_FALLBACK.copy()
+
+
+def _sosfilt_cascade(
+    sos: np.ndarray, x: np.ndarray, zi: Optional[np.ndarray] = None
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Stateful second-order-sections filter (uses SciPy C path when installed)."""
+    arr = np.asarray(x, dtype=np.float64).reshape(-1)
+    n_sec = int(sos.shape[0])
+    state = (
+        np.zeros((n_sec, 2), dtype=np.float64)
+        if zi is None
+        else np.array(zi, dtype=np.float64, copy=True)
+    )
+    if arr.size == 0:
+        return np.zeros(0, dtype=np.float32), state
+    try:
+        from scipy.signal import sosfilt  # type: ignore
+
+        y, zf = sosfilt(sos, arr, zi=state)
+        return np.ascontiguousarray(y, dtype=np.float32), np.asarray(zf, dtype=np.float64)
+    except Exception:
+        pass
+
+    # Pure-NumPy Direct Form II Transposed fallback for unit-test environments.
+    y = arr.copy()
+    for s in range(n_sec):
+        b0, b1, b2, _a0, a1, a2 = sos[s]
+        z1 = float(state[s, 0])
+        z2 = float(state[s, 1])
+        out = np.empty_like(y)
+        for i in range(y.size):
+            xi = float(y[i])
+            yi = b0 * xi + z1
+            z1 = b1 * xi - a1 * yi + z2
+            z2 = b2 * xi - a2 * yi
+            out[i] = yi
+        state[s, 0] = z1
+        state[s, 1] = z2
+        y = out
+    return np.ascontiguousarray(y, dtype=np.float32), state
 
 _CONFIG_KEYS = (
     "spec_channels",
@@ -195,7 +261,38 @@ class RvcRealtimeEngine:
         self._index_rate = 0.0
         self._block_ms = 60.0
         self._extra_time_s = 0.5
+        self._right_lookahead_s = _RIGHT_LOOKAHEAD_S
+        self._hpf_sos = _build_hpf_sos()
+        self._hpf_zi = np.zeros((self._hpf_sos.shape[0], 2), dtype=np.float64)
         self._buf16 = np.zeros(0, dtype=np.float32)
+
+    def _apply_hpf_16k(self, wav16: np.ndarray) -> np.ndarray:
+        """Apply stateful 55 Hz 5th-order Butterworth HPF to 16 kHz mic audio."""
+        if wav16.size == 0:
+            return wav16
+        filtered, self._hpf_zi = _sosfilt_cascade(self._hpf_sos, wav16, self._hpf_zi)
+        return filtered
+
+    def _streaming_window_samples(self, extra_out_samples: int = 1200) -> int:
+        """Compute fixed 16 kHz rolling window aligned to ContentVec's 20 ms stride."""
+        block_s = max(self._block_ms / 1000.0, 0.01)
+        extra_s = max(0, int(extra_out_samples)) / float(STREAM_SR)
+        total_s = float(
+            np.clip(self._extra_time_s + block_s + extra_s + self._right_lookahead_s + 0.04, 0.25, 6.0)
+        )
+        raw = int(math.ceil(MODEL_SR * total_s))
+        rem = raw % _CONTENTVEC_HOP_16K
+        return raw if rem == 0 else raw + (_CONTENTVEC_HOP_16K - rem)
+
+    def _streaming_decode_frames(self, target_out_samples: int) -> int:
+        """Number of 10 ms vocoder frames needed for HiFi-GAN tail decode.
+
+        Includes the output block + SOLA overlap + 40 ms right lookahead + 80 ms
+        left receptive-field/resampler guard margin so HiFi-GAN produces audio
+        identical to full-window synthesis at ~2.5-3x higher speed.
+        """
+        need_s = (max(0, int(target_out_samples)) / float(STREAM_SR)) + self._right_lookahead_s + 0.080
+        return max(16, int(math.ceil(need_s * 100.0)))
 
     # ------------------------------------------------------------------
     # public API
@@ -249,7 +346,10 @@ class RvcRealtimeEngine:
                 mean_only=mean_only, **kwargs,
             )
             loaded, skipped = load_matching_state_dict(model, weight)
-            model.eval().to(self.device)
+            model.eval()
+            if hasattr(model, "remove_weight_norm"):
+                model.remove_weight_norm()
+            model.to(self.device)
             if self._dtype == torch.float16:
                 model.half()
             self._model = model
@@ -262,12 +362,16 @@ class RvcRealtimeEngine:
             if self._f0_method not in ("fcpe", "rmvpe"):
                 self._f0_method = "fcpe"
             self._buf16 = np.zeros(0, dtype=np.float32)
+            self._hpf_zi = np.zeros((self._hpf_sos.shape[0], 2), dtype=np.float64)
             self._ready = True
             # Warm up pitch extractor + CUDA kernels at the exact fixed streaming
-            # window size so even Block 0 runs at steady-state speed (~60 ms).
+            # window size and tail-decode frame count so Block 0 runs at steady-state speed.
             try:
-                warm_len = int(MODEL_SR * float(np.clip(self._extra_time_s + (self._block_ms / 1000.0) + 0.065, 0.25, 6.0)))
-                self._infer_window(np.zeros(warm_len, dtype=np.float32))
+                warm_len = self._streaming_window_samples(1200)
+                warm_frames = self._streaming_decode_frames(
+                    int(round(self._block_ms * STREAM_SR / 1000.0)) + 1200
+                )
+                self._infer_window(np.zeros(warm_len, dtype=np.float32), return_frames=warm_frames)
             except Exception as exc:
                 _log.debug("[rvc] warmup skipped: %s", exc)
 
@@ -317,22 +421,23 @@ class RvcRealtimeEngine:
         if chunk.size == 0:
             return
         with self._lock:
-            wav16 = resample_audio(chunk, STREAM_SR, MODEL_SR)
+            wav16 = self._apply_hpf_16k(resample_audio(chunk, STREAM_SR, MODEL_SR))
             self._buf16 = (
                 np.concatenate([self._buf16, wav16]).astype(np.float32, copy=False)
                 if self._buf16.size else wav16.astype(np.float32, copy=False)
             )
-            block_s = max(self._block_ms / 1000.0, 0.01)
-            window = int(MODEL_SR * float(np.clip(self._extra_time_s + block_s + 0.05, 0.15, 6.0)))
+            window = self._streaming_window_samples(1200)
             if self._buf16.size > window:
                 self._buf16 = np.ascontiguousarray(self._buf16[-window:])
 
     def process_chunk_48k_sola(self, chunk_48k: np.ndarray, extra_out_samples: int = 0) -> np.ndarray:
         """Convert one 48 kHz block, returning ``len(chunk) + extra_out_samples`` continuous frames.
 
-        The leading ``extra_out_samples`` frames are real overlapping audio from the
-        preceding tail of the same RVC window so :meth:`SolaCrossfader.process_overlap`
-        can phase-lock and Hann-blend two real speech waveforms with zero RMS dip.
+        The returned slice sits ``_right_lookahead_s`` (40 ms) inside the rolling
+        buffer so ContentVec, RMVPE/FCPE, HiFi-GAN, and the polyphase resampler
+        all see real future context on the right edge (eliminating consonant and
+        vowel muffling). The leading ``extra_out_samples`` frames overlap the
+        preceding output tail for phase-locked SOLA blending.
         """
         chunk = np.ascontiguousarray(np.asarray(chunk_48k, dtype=np.float32).reshape(-1))
         extra = max(0, int(extra_out_samples))
@@ -343,16 +448,12 @@ class RvcRealtimeEngine:
             if not self._ready or self._model is None:
                 return np.zeros(target_len, dtype=np.float32)
 
-            wav16 = resample_audio(chunk, STREAM_SR, MODEL_SR)
+            wav16 = self._apply_hpf_16k(resample_audio(chunk, STREAM_SR, MODEL_SR))
             self._buf16 = (
                 np.concatenate([self._buf16, wav16]).astype(np.float32, copy=False)
                 if self._buf16.size else wav16.astype(np.float32, copy=False)
             )
-            block_s = max(self._block_ms / 1000.0, 0.01)
-            extra_s = extra / float(STREAM_SR)
-            window = int(
-                MODEL_SR * float(np.clip(self._extra_time_s + block_s + extra_s + 0.04, 0.25, 6.0))
-            )
+            window = self._streaming_window_samples(extra)
             # Always keep a fixed-size rolling window (left zero-padded until full)
             # so PyTorch/cuDNN never re-allocates or stalls on growing shapes on blocks 0..4.
             if self._buf16.size > window:
@@ -363,27 +464,42 @@ class RvcRealtimeEngine:
                 )
 
             try:
-                audio = self._infer_window(self._buf16)
+                decode_frames = self._streaming_decode_frames(target_len)
+                audio = self._infer_window(self._buf16, return_frames=decode_frames)
             except Exception as exc:
                 _log.warning("[rvc] inference failed: %s", exc)
                 self._buf16 = np.zeros(0, dtype=np.float32)
+                self._hpf_zi = np.zeros((self._hpf_sos.shape[0], 2), dtype=np.float64)
                 return np.zeros(target_len, dtype=np.float32)
 
-            # Resample with a 20 ms left guard margin so polyphase filtering never
-            # rings or clicks at the start of the returned SOLA region.
-            need_tgt = max(1, int(round(target_len * self._tgt_sr / float(STREAM_SR))))
+            # Slice the interior [-(target_len + right_out) : -right_out] with a
+            # 20 ms left polyphase guard margin (the 40 ms right tail acts as a
+            # free right polyphase guard margin as well).
+            right_out = int(round(self._right_lookahead_s * STREAM_SR))
+            total_out = target_len + right_out
+            need_tgt = max(1, int(round(total_out * self._tgt_sr / float(STREAM_SR))))
             guard_tgt = int(round(0.020 * self._tgt_sr))
             slice_tgt = min(audio.size, need_tgt + guard_tgt)
             seg = audio[-slice_tgt:] if slice_tgt > 0 else audio
             resamp = resample_audio(seg, self._tgt_sr, STREAM_SR)
-            if resamp.size >= target_len:
+            if resamp.size >= total_out and right_out > 0:
+                end_idx = resamp.size - right_out
+                out = resamp[end_idx - target_len : end_idx]
+            elif resamp.size >= target_len:
                 out = resamp[-target_len:]
             else:
                 out = np.pad(resamp, (target_len - resamp.size, 0))
 
-            # Subtle RMS envelope matching (rms_mix_rate=0.25) keeps natural dynamics
-            # and prevents vocoder buzz during soft syllables/pauses.
-            in_rms = float(np.sqrt(np.mean(np.square(chunk, dtype=np.float64))))
+            # Time-aligned subtle RMS envelope matching (rms_mix_rate=0.25) keeps
+            # natural dynamics and prevents vocoder buzz during soft pauses.
+            chunk_16k = max(1, wav16.size)
+            right_16k = int(round(self._right_lookahead_s * MODEL_SR))
+            if right_16k > 0 and self._buf16.size >= chunk_16k + right_16k:
+                end16 = self._buf16.size - right_16k
+                ref_in = self._buf16[end16 - chunk_16k : end16]
+            else:
+                ref_in = wav16
+            in_rms = float(np.sqrt(np.mean(np.square(ref_in, dtype=np.float64))))
             out_tail = out[-chunk.size:]
             out_rms = float(np.sqrt(np.mean(np.square(out_tail, dtype=np.float64))))
             if out_rms > 1e-4:
@@ -407,6 +523,15 @@ class RvcRealtimeEngine:
                 raise RuntimeError("No RVC voice loaded")
             audio, sr = _read_wav_mono(Path(src_wav))
             wav16 = resample_audio(audio, sr, MODEL_SR)
+            if wav16.size > 32:
+                try:
+                    from scipy.signal import sosfiltfilt  # type: ignore
+
+                    wav16 = np.ascontiguousarray(
+                        sosfiltfilt(self._hpf_sos, wav16.astype(np.float64)), dtype=np.float32
+                    )
+                except Exception:
+                    wav16, _ = _sosfilt_cascade(self._hpf_sos, wav16)
             win = int(MODEL_SR * _WINDOW_S)
             overlap = int(MODEL_SR * _WINDOW_OVERLAP_S)
             hop = max(1, win - overlap)
@@ -440,12 +565,14 @@ class RvcRealtimeEngine:
         """Drop the rolling context (e.g. after a stream restart)."""
         with self._lock:
             self._buf16 = np.zeros(0, dtype=np.float32)
+            self._hpf_zi = np.zeros((self._hpf_sos.shape[0], 2), dtype=np.float64)
 
     def unload(self) -> None:
         """Release every GPU/CPU model and tensor held by the engine."""
         with self._lock:
             self._ready = False
             self._buf16 = np.zeros(0, dtype=np.float32)
+            self._hpf_zi = np.zeros((self._hpf_sos.shape[0], 2), dtype=np.float64)
             self._index = None
             self._index_vectors = None
             self._fcpe = None
@@ -626,7 +753,7 @@ class RvcRealtimeEngine:
     # ------------------------------------------------------------------
     # inference core
     # ------------------------------------------------------------------
-    def _infer_window(self, wav16: np.ndarray) -> np.ndarray:
+    def _infer_window(self, wav16: np.ndarray, return_frames: Optional[int] = None) -> np.ndarray:
         torch = self._torch
         model = self._model
         if model is None:
@@ -643,6 +770,7 @@ class RvcRealtimeEngine:
         phone = feats.to(self._dtype) if self._dtype is not None else feats
         lengths = torch.LongTensor([p_len]).to(self.device)
         sid = torch.LongTensor([0]).to(self.device)
+        ret_len = int(return_frames) if return_frames is not None and int(return_frames) < p_len else None
 
         with torch.inference_mode():
             if getattr(model, "use_f0", True):
@@ -654,9 +782,15 @@ class RvcRealtimeEngine:
                 nsff0 = nsff0.to(self.device)
                 if self._dtype == torch.float16:
                     nsff0 = nsff0.half()
-                audio = model.infer(phone, lengths, pitch, nsff0, sid)[0]
+                if ret_len is not None:
+                    audio = model.infer(phone, lengths, pitch, nsff0, sid, return_length=ret_len)[0]
+                else:
+                    audio = model.infer(phone, lengths, pitch, nsff0, sid)[0]
             else:
-                audio = model.infer(phone, lengths, sid)[0]
+                if ret_len is not None:
+                    audio = model.infer(phone, lengths, sid, return_length=ret_len)[0]
+                else:
+                    audio = model.infer(phone, lengths, sid)[0]
 
         out = audio[0, 0].float().cpu().numpy().astype(np.float32)
         return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)

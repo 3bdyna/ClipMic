@@ -74,13 +74,25 @@ if _TORCH_AVAILABLE:
             self.register_parameter("weight", None)
             self.weight_g = nn.Parameter(g)
             self.weight_v = nn.Parameter(weight.clone())
+            self._wn_baked = False
 
         def _wn_weight(self) -> Any:
             v = self.weight_v
             return v * (self.weight_g / v.norm(dim=(1, 2), keepdim=True).clamp_min(1e-8))
 
+        def remove_weight_norm(self) -> None:
+            if getattr(self, "_wn_baked", False):
+                return
+            with torch.no_grad():
+                baked = self._wn_weight().detach().clone()
+            del self.weight_g
+            del self.weight_v
+            self.weight = nn.Parameter(baked)
+            self._wn_baked = True
+
         def forward(self, x: Any) -> Any:
-            return self._conv_forward(x, self._wn_weight(), self.bias)
+            weight = self.weight if getattr(self, "_wn_baked", False) else self._wn_weight()
+            return self._conv_forward(x, weight, self.bias)
 
     class _WNConvT1d(nn.ConvTranspose1d):  # type: ignore[misc]
         """``ConvTranspose1d`` exposing legacy ``weight_g``/``weight_v``."""
@@ -93,15 +105,27 @@ if _TORCH_AVAILABLE:
             self.register_parameter("weight", None)
             self.weight_g = nn.Parameter(g)
             self.weight_v = nn.Parameter(weight.clone())
+            self._wn_baked = False
 
         def _wn_weight(self) -> Any:
             v = self.weight_v
             return v * (self.weight_g / v.norm(dim=(1, 2), keepdim=True).clamp_min(1e-8))
 
+        def remove_weight_norm(self) -> None:
+            if getattr(self, "_wn_baked", False):
+                return
+            with torch.no_grad():
+                baked = self._wn_weight().detach().clone()
+            del self.weight_g
+            del self.weight_v
+            self.weight = nn.Parameter(baked)
+            self._wn_baked = True
+
         def forward(self, x: Any) -> Any:
+            weight = self.weight if getattr(self, "_wn_baked", False) else self._wn_weight()
             return F.conv_transpose1d(
                 x,
-                self._wn_weight(),
+                weight,
                 self.bias,
                 self.stride,
                 self.padding,
@@ -202,7 +226,14 @@ class WN(nn.Module):
         return output * x_mask
 
     def remove_weight_norm(self) -> None:
-        return None
+        if hasattr(self, "cond_layer") and hasattr(self.cond_layer, "remove_weight_norm"):
+            self.cond_layer.remove_weight_norm()
+        for layer in self.in_layers:
+            if hasattr(layer, "remove_weight_norm"):
+                layer.remove_weight_norm()
+        for layer in self.res_skip_layers:
+            if hasattr(layer, "remove_weight_norm"):
+                layer.remove_weight_norm()
 
 
 class FFN(nn.Module):
@@ -516,7 +547,12 @@ class ResBlock1(nn.Module):
         return x
 
     def remove_weight_norm(self) -> None:
-        return None
+        for conv in self.convs1:
+            if hasattr(conv, "remove_weight_norm"):
+                conv.remove_weight_norm()
+        for conv in self.convs2:
+            if hasattr(conv, "remove_weight_norm"):
+                conv.remove_weight_norm()
 
 
 class ResBlock2(nn.Module):
@@ -534,7 +570,9 @@ class ResBlock2(nn.Module):
         return x
 
     def remove_weight_norm(self) -> None:
-        return None
+        for conv in self.convs:
+            if hasattr(conv, "remove_weight_norm"):
+                conv.remove_weight_norm()
 
 
 def _resblock(name: str) -> Any:
@@ -585,7 +623,12 @@ class Generator(nn.Module):
         return torch.tanh(x)
 
     def remove_weight_norm(self) -> None:
-        return None
+        for up in self.ups:
+            if hasattr(up, "remove_weight_norm"):
+                up.remove_weight_norm()
+        for rb in self.resblocks:
+            if hasattr(rb, "remove_weight_norm"):
+                rb.remove_weight_norm()
 
 
 class GeneratorNSF(Generator):
@@ -674,12 +717,18 @@ class SynthesizerTrnMs768NSFsid(nn.Module):
         self.emb_g = nn.Embedding(spk_embed_dim, gin_channels)
 
     def infer(self, phone: Any, phone_lengths: Any, pitch: Any, nsff0: Any,
-              sid: Any, rate: Optional[Any] = None) -> Tuple[Any, Any, Any]:
+              sid: Any, rate: Optional[Any] = None,
+              return_length: Optional[int] = None) -> Tuple[Any, Any, Any]:
         g = self.emb_g(sid).unsqueeze(-1)
         m_p, logs_p, x_mask = self.enc_p(phone, pitch, phone_lengths)
         z_p = (m_p + torch.exp(logs_p) * torch.randn_like(m_p) * 0.66666) * x_mask
         z = self.flow(z_p, x_mask, g=g, reverse=True)
-        audio = self.dec(z * x_mask, nsff0, g=g)
+        z_in = z * x_mask
+        if return_length is not None and 0 < int(return_length) < int(z_in.shape[-1]):
+            keep = int(return_length)
+            z_in = z_in[..., -keep:]
+            nsff0 = nsff0[..., -keep:]
+        audio = self.dec(z_in, nsff0, g=g)
         return audio, x_mask, (z, z_p, m_p, logs_p)
 
     def remove_weight_norm(self) -> None:
@@ -719,12 +768,17 @@ class SynthesizerTrnMs768NSFsid_nono(nn.Module):
         self.emb_g = nn.Embedding(spk_embed_dim, gin_channels)
 
     def infer(self, phone: Any, phone_lengths: Any, sid: Any,
-              rate: Optional[Any] = None) -> Tuple[Any, Any, Any]:
+              rate: Optional[Any] = None,
+              return_length: Optional[int] = None) -> Tuple[Any, Any, Any]:
         g = self.emb_g(sid).unsqueeze(-1)
         m_p, logs_p, x_mask = self.enc_p(phone, None, phone_lengths)
         z_p = (m_p + torch.exp(logs_p) * torch.randn_like(m_p) * 0.66666) * x_mask
         z = self.flow(z_p, x_mask, g=g, reverse=True)
-        audio = self.dec(z * x_mask, g=g)
+        z_in = z * x_mask
+        if return_length is not None and 0 < int(return_length) < int(z_in.shape[-1]):
+            keep = int(return_length)
+            z_in = z_in[..., -keep:]
+        audio = self.dec(z_in, g=g)
         return audio, x_mask, (z, z_p, m_p, logs_p)
 
     def remove_weight_norm(self) -> None:
@@ -1040,13 +1094,13 @@ class RMVPEPitchExtractor:
             self.model.half()
         self._half = is_half and self.device == "cuda"
         self._mel_basis = torch_.from_numpy(_mel_filterbank(n_mels=self.n_mels)).float().to(self.device)
+        self._hann_window = torch_.hann_window(1024, device=self.device)
 
     def _mel(self, audio16: np.ndarray) -> Any:
         torch_ = self._torch
         wav = torch_.from_numpy(np.ascontiguousarray(audio16, dtype=np.float32)).to(self.device)
-        window = torch_.hann_window(1024, device=wav.device)
         spec = torch_.stft(wav, n_fft=1024, hop_length=self.hop_length, win_length=1024,
-                           window=window, center=True, pad_mode="reflect",
+                           window=self._hann_window, center=True, pad_mode="reflect",
                            return_complex=True)
         mag = spec.abs()
         mel = torch_.matmul(self._mel_basis, mag).clamp_min(1e-5).log()

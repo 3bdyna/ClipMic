@@ -54,7 +54,8 @@ from i18n import get_lang, is_rtl, ltr, t
 _log = logging.getLogger("clipmic.voice_changer_ui")
 
 _AUDIO_EXTS = (
-    ".wav", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wma", ".mp4", ".mkv", ".webm",
+    ".wav", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wma",
+    ".mp4", ".mkv", ".webm", ".mov", ".avi", ".wmv", ".m4v", ".flv", ".ts",
 )
 _RVC_EXTS = (".pth", ".zip")
 
@@ -194,11 +195,20 @@ class _VoiceImportWorker(QThread):
 
     done = Signal(str, object, str)  # kind, entry dict, error
 
-    def __init__(self, kind: str, src_path: Path, display_name: str = "", parent=None) -> None:
+    def __init__(
+        self,
+        kind: str,
+        src_path: Path,
+        display_name: str = "",
+        parent=None,
+        *,
+        cleanup_src: bool = False,
+    ) -> None:
         super().__init__(parent)
         self._kind = "clone" if str(kind) == "clone" else "rvc"
         self._src = Path(src_path)
         self._name = str(display_name or "")
+        self._cleanup_src = bool(cleanup_src)
 
     def run(self) -> None:  # pragma: no cover - ffmpeg / archive extraction
         try:
@@ -210,6 +220,12 @@ class _VoiceImportWorker(QThread):
             _log.warning("Voice import failed: %s", exc)
             self.done.emit(self._kind, None, str(exc))
             return
+        finally:
+            if self._cleanup_src:
+                try:
+                    self._src.unlink(missing_ok=True)
+                except OSError:
+                    pass
         self.done.emit(self._kind, entry, "")
 
 
@@ -1347,6 +1363,20 @@ class VoiceChangerWidget(QWidget):
         if self._shutting_down:
             return
         self._gpu = info if isinstance(info, ai_runtime.GpuInfo) else None
+        if (
+            self._gpu is not None
+            and str(self._cfg("ai_voice_preset", "auto") or "auto") == "auto"
+            and not bool(self._config.get("ai_voice_f0_manual", False))
+        ):
+            resolved = ai_runtime.preset_params("auto", self._gpu)
+            auto_f0 = str(resolved.get("f0_method") or "fcpe")
+            if self._config.get("ai_voice_f0_method") != auto_f0:
+                self._config["ai_voice_f0_method"] = auto_f0
+                f0_idx = self._f0_combo.findData(auto_f0)
+                if f0_idx >= 0:
+                    self._f0_combo.blockSignals(True)
+                    self._f0_combo.setCurrentIndex(f0_idx)
+                    self._f0_combo.blockSignals(False)
         self._render_gpu_info()
         self._render_telemetry()
 
@@ -1852,8 +1882,39 @@ class VoiceChangerWidget(QWidget):
         src = Path(str(files[0]))
         if not src.is_file():
             return
-        self._set_status("ai.import_running", name=src.name)
-        worker = _VoiceImportWorker(kind, src, "", self)
+        if kind == "clone":
+            self._open_clone_prep(src, default_name=src.stem)
+            return
+        self._start_voice_import(kind, src, "")
+
+    def _open_clone_prep(self, src: Path, default_name: str = "") -> None:
+        if self._import_worker is not None and self._import_worker.isRunning():
+            self.status_toast.emit(t("ai.import_busy"))
+            return
+        from clone_prep_dialog import ClonePrepDialog
+        from PySide6.QtWidgets import QDialog
+
+        dlg = ClonePrepDialog(
+            src,
+            injector=self._injector,
+            default_name=default_name or src.stem,
+            parent=self,
+        )
+        try:
+            from ui import ensure_on_screen
+
+            ensure_on_screen(dlg)
+        except Exception:
+            pass
+        if dlg.exec() != QDialog.DialogCode.Accepted or not dlg.result_wav:
+            return
+        self._start_voice_import("clone", dlg.result_wav, dlg.result_name, cleanup_src=True)
+
+    def _start_voice_import(
+        self, kind: str, src: Path, display_name: str = "", *, cleanup_src: bool = False
+    ) -> None:
+        self._set_status("ai.import_running", name=display_name or src.name)
+        worker = _VoiceImportWorker(kind, src, display_name, self, cleanup_src=cleanup_src)
         worker.done.connect(self._on_import_done)
         worker.finished.connect(worker.deleteLater)
         self._import_worker = worker
@@ -1894,7 +1955,7 @@ class VoiceChangerWidget(QWidget):
         if wav is None:
             self.status_toast.emit(t("ai.err_clip_missing"))
             return
-        self._import_voice_files([str(wav)], "clone")
+        self._open_clone_prep(wav, default_name=clip.name)
 
     def _set_mode_page(self, index: int) -> None:
         index = 0 if int(index) <= 0 else 1
@@ -2070,11 +2131,13 @@ class VoiceChangerWidget(QWidget):
 
     def _on_f0_changed(self, _index: int) -> None:
         self._config["ai_voice_f0_method"] = str(self._f0_combo.currentData() or "fcpe")
+        self._config["ai_voice_f0_manual"] = True
         self._schedule_persist()
 
     def _on_preset_changed(self, _index: int) -> None:
         preset = str(self._perf_combo.currentData() or "auto")
         self._config["ai_voice_preset"] = preset
+        self._config["ai_voice_f0_manual"] = False
         resolved = ai_runtime.preset_params(preset, self._gpu)
         self._config["ai_voice_f0_method"] = str(resolved.get("f0_method") or "fcpe")
         self._config["ai_voice_diffusion_steps"] = int(resolved.get("diffusion_steps") or 6)

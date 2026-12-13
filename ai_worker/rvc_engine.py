@@ -185,28 +185,32 @@ def _write_wav_16bit(path: Path, audio: np.ndarray, sample_rate: int) -> None:
         handle.writeframes(pcm.tobytes())
 
 
-def _resize_frames(values: np.ndarray, frames: int) -> np.ndarray:
+def _align_f0_frames(values: np.ndarray, frames: int) -> np.ndarray:
+    """Slice/pad 10 ms F0 frames to ``frames`` without stretching the time axis."""
     arr = np.asarray(values, dtype=np.float32).reshape(-1)
     if frames <= 0:
         return np.zeros(0, dtype=np.float32)
-    if arr.size == 0:
-        return np.zeros(frames, dtype=np.float32)
     if arr.size == frames:
         return arr
-    idx = np.floor(np.arange(frames, dtype=np.float64) * arr.size / frames)
-    idx = np.clip(idx.astype(np.int64), 0, arr.size - 1)
-    return arr[idx]
+    if arr.size > frames:
+        return np.ascontiguousarray(arr[:frames], dtype=np.float32)
+    return np.ascontiguousarray(np.pad(arr, (0, frames - arr.size)), dtype=np.float32)
 
 
 def _coarse_pitch(f0: np.ndarray) -> np.ndarray:
-    """RVC coarse pitch bins: 0 unvoiced, otherwise 1..255."""
+    """Official RVC coarse pitch bins: 1 for unvoiced/floor, 1..255 for voiced.
+
+    RVC checkpoints never train embedding index 0; unvoiced frames MUST map to 1.
+    """
     hz = np.asarray(f0, dtype=np.float32).reshape(-1)
     mel = 1127.0 * np.log(1.0 + np.maximum(hz, 0.0) / 700.0)
     lo = 1127.0 * math.log(1.0 + _F0_MIN / 700.0)
     hi = 1127.0 * math.log(1.0 + _F0_MAX / 700.0)
-    bins = (mel - lo) * 254.0 / (hi - lo) + 1.0
-    bins[hz <= 0.0] = 0.0
-    return np.clip(np.rint(bins), 0.0, 255.0).astype(np.int64)
+    pos = mel > 0.0
+    mel[pos] = (mel[pos] - lo) * 254.0 / (hi - lo) + 1.0
+    mel[mel <= 1.0] = 1.0
+    mel[mel > 255.0] = 255.0
+    return np.rint(mel).astype(np.int64)
 
 
 def _checkpoint_meta(checkpoint: Dict[str, Any]) -> Dict[str, Any]:
@@ -491,8 +495,8 @@ class RvcRealtimeEngine:
             else:
                 out = np.pad(resamp, (target_len - resamp.size, 0))
 
-            # Time-aligned subtle RMS envelope matching (rms_mix_rate=0.25) keeps
-            # natural dynamics and prevents vocoder buzz during soft pauses.
+            # Time-aligned subtle RMS envelope matching (rms_mix_rate=0.25) plus
+            # soft silence gating so pauses stay clean without vocoder hum.
             chunk_16k = max(1, wav16.size)
             right_16k = int(round(self._right_lookahead_s * MODEL_SR))
             if right_16k > 0 and self._buf16.size >= chunk_16k + right_16k:
@@ -503,11 +507,14 @@ class RvcRealtimeEngine:
             in_rms = float(np.sqrt(np.mean(np.square(ref_in, dtype=np.float64))))
             out_tail = out[-chunk.size:]
             out_rms = float(np.sqrt(np.mean(np.square(out_tail, dtype=np.float64))))
+            silence_gate = float(np.clip((in_rms - 0.0012) / 0.0030, 0.0, 1.0))
             if out_rms > 1e-4:
-                ref_rms = max(in_rms * 2.5, 0.01)
-                ratio = min(ref_rms / out_rms, 1.5)
-                gain = float(np.power(ratio, 0.25))
+                ref_rms = max(in_rms * 2.2, 1e-4)
+                ratio = float(np.clip(ref_rms / out_rms, 0.15, 1.5))
+                gain = float(np.power(ratio, 0.25)) * silence_gate
                 out = out * gain
+            else:
+                out = out * silence_gate
 
             out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
             return np.ascontiguousarray(soft_limit(out, 0.98), dtype=np.float32)
@@ -729,16 +736,15 @@ class RvcRealtimeEngine:
         return torch.from_numpy(np.ascontiguousarray(arr, dtype=np.float32)).unsqueeze(0).to(self.device)
 
     def _content_features(self, wav16: np.ndarray):
+        """Extract ContentVec layer-12 features, returning ``(blended, clean_feats0)``."""
         torch = self._torch
         hubert = self._ensure_hubert()
         arr = np.ascontiguousarray(wav16, dtype=np.float32)
-        # Normalize quiet headset mics into ContentVec's sweet-spot RMS (~0.12)
-        # without ever amplifying pure room silence.
-        rms = float(np.sqrt(np.mean(np.square(arr, dtype=np.float64))))
-        if rms > 3e-4:
-            scale = min(8.0, 0.12 / rms)
-            if scale > 1.05:
-                arr = np.clip(arr * scale, -0.98, 0.98).astype(np.float32, copy=False)
+        # Peak-safe normalization (never clips speech peaks into distortion!).
+        peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+        if 1e-3 < peak < 0.5:
+            scale = min(6.0, 0.85 / peak)
+            arr = (arr * scale).astype(np.float32, copy=False)
         tensor = torch.from_numpy(arr).unsqueeze(0)
         tensor = tensor.to(self.device)
         if self._dtype == torch.float16:
@@ -747,11 +753,12 @@ class RvcRealtimeEngine:
             out = hubert(tensor, output_hidden_states=True, return_dict=True)
             hidden = getattr(out, "hidden_states", None)
             if hidden is not None and len(hidden) > 12:
-                feats = hidden[12]
+                feats0 = hidden[12]
             else:  # pragma: no cover - defensive for odd transformer builds
-                feats = getattr(out, "last_hidden_state", out[0])
-        feats = torch.nan_to_num(feats.float(), nan=0.0, posinf=0.0, neginf=0.0)
-        return self._blend_index(feats)
+                feats0 = getattr(out, "last_hidden_state", out[0])
+        feats0 = torch.nan_to_num(feats0.float(), nan=0.0, posinf=0.0, neginf=0.0)
+        feats = self._blend_index(feats0)
+        return feats, feats0
 
     def _ensure_fcpe(self):
         if self._fcpe is not None:
@@ -795,17 +802,24 @@ class RvcRealtimeEngine:
         return np.maximum(f0, 0.0).astype(np.float32)
 
     def _extract_f0(self, wav16: np.ndarray) -> np.ndarray:
+        # Official RVC/Applio peak-quantile normalization so quiet mics/clips
+        # don't hit RMVPE's log-mel clamp floor and drop voiced frames.
+        wav_f0 = np.ascontiguousarray(wav16, dtype=np.float32)
+        if wav_f0.size > 0:
+            scale = float(np.quantile(np.abs(wav_f0), 0.999))
+            if scale > 1e-3:
+                wav_f0 = np.clip(wav_f0 / scale, -1.0, 1.0).astype(np.float32, copy=False)
         if self._f0_method == "rmvpe":
             extractor = self._ensure_rmvpe()
             if extractor is None:
                 _log.warning("[rvc] rmvpe.pt missing, falling back to FCPE")
             else:
                 try:
-                    return extractor.infer(wav16)
+                    return extractor.infer(wav_f0)
                 except Exception as exc:
                     _log.warning("[rvc] RMVPE failed (%s), falling back to FCPE", exc)
         try:
-            return self._fcpe_f0(wav16)
+            return self._fcpe_f0(wav_f0)
         except Exception as exc:
             _log.error("[rvc] pitch extraction failed: %s", exc)
             return np.zeros(max(1, wav16.size // 160), dtype=np.float32)
@@ -822,12 +836,11 @@ class RvcRealtimeEngine:
         if wav16.size < 1600:
             wav16 = np.pad(wav16, (0, 1600 - wav16.size))
 
-        feats = self._content_features(wav16)
+        feats, feats0 = self._content_features(wav16)
         feats = torch.nn.functional.interpolate(
             feats.transpose(1, 2), scale_factor=2.0, mode="nearest"
         ).transpose(1, 2).contiguous()
         p_len = int(feats.shape[1])
-        phone = feats.to(self._dtype) if self._dtype is not None else feats
         lengths = torch.LongTensor([p_len]).to(self.device)
         sid = torch.LongTensor([0]).to(self.device)
         ret_len = int(return_frames) if return_frames is not None and int(return_frames) < p_len else None
@@ -835,18 +848,25 @@ class RvcRealtimeEngine:
         with torch.inference_mode():
             if getattr(model, "use_f0", True):
                 f0 = self._extract_f0(wav16) * (2.0 ** (float(self._pitch) / 12.0))
-                f0 = _resize_frames(f0, p_len)
-                pitch = torch.from_numpy(_coarse_pitch(f0)).unsqueeze(0).long()
-                nsff0 = torch.from_numpy(f0.astype(np.float32)).unsqueeze(0)
-                pitch = pitch.to(self.device)
-                nsff0 = nsff0.to(self.device)
-                if self._dtype == torch.float16:
-                    nsff0 = nsff0.half()
+                f0 = _align_f0_frames(f0, p_len)
+                pitch = torch.from_numpy(_coarse_pitch(f0)).unsqueeze(0).long().to(self.device)
+                nsff0_f32 = torch.from_numpy(f0.astype(np.float32)).unsqueeze(0).to(self.device)
+                # Official RVC protect=0.33 preserves crisp voiceless consonants/breaths
+                # instead of letting FAISS replace them with voiced vowel frames.
+                if self._index is not None and self._index_rate > 0.0:
+                    feats0_up = torch.nn.functional.interpolate(
+                        feats0.transpose(1, 2), scale_factor=2.0, mode="nearest"
+                    ).transpose(1, 2).contiguous()
+                    pf_mask = torch.where(nsff0_f32 > 0.0, 1.0, 0.33).unsqueeze(-1)
+                    feats = feats * pf_mask + feats0_up * (1.0 - pf_mask)
+                phone = feats.to(self._dtype) if self._dtype is not None else feats
+                nsff0 = nsff0_f32.half() if self._dtype == torch.float16 else nsff0_f32
                 if ret_len is not None:
                     audio = model.infer(phone, lengths, pitch, nsff0, sid, return_length=ret_len)[0]
                 else:
                     audio = model.infer(phone, lengths, pitch, nsff0, sid)[0]
             else:
+                phone = feats.to(self._dtype) if self._dtype is not None else feats
                 if ret_len is not None:
                     audio = model.infer(phone, lengths, sid, return_length=ret_len)[0]
                 else:

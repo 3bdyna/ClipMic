@@ -484,31 +484,42 @@ class SineGen(nn.Module):
         self.voiced_threshold = voiced_threshold
 
     def forward(self, f0: Any, upp: int = 1) -> Tuple[Any, Any, Any]:
+        """Exact official RVC/Applio NSF SineGenerator phase-locked synthesis."""
         with torch.no_grad():
-            f0_raw = f0.float()[:, None]
-            uv_frame = (f0_raw > self.voiced_threshold).float()
-            if upp and int(upp) > 1:
-                uv_up = F.interpolate(uv_frame, scale_factor=int(upp), mode="nearest")[:, 0]
-                if f0_raw.shape[-1] >= 2:
-                    f0_up = F.interpolate(
-                        f0_raw, scale_factor=int(upp), mode="linear", align_corners=False
-                    )[:, 0]
-                else:
-                    f0_up = F.interpolate(f0_raw, scale_factor=int(upp), mode="nearest")[:, 0]
+            f0_in = f0.float().unsqueeze(-1)  # [B, T, 1]
+            batch_size = int(f0_in.shape[0])
+            u = max(1, int(upp))
+
+            # Exact piecewise-constant frame phase increments with wrap-free carry
+            # (never sweeps pitch toward 0 Hz at voiced/unvoiced boundaries).
+            grid = torch.arange(1, u + 1, dtype=torch.float32, device=f0_in.device)
+            phase_inc = (f0_in / float(self.samp_rate)) * grid
+            if f0_in.shape[1] > 1:
+                phase_rem = torch.fmod(phase_inc[:, :-1, -1:] + 0.5, 1.0) - 0.5
+                cum_phase = phase_rem.cumsum(dim=1).fmod(1.0)
+                phase_inc = phase_inc + F.pad(cum_phase, (0, 0, 1, 0), mode="constant")
+            phase_inc = phase_inc.reshape(batch_size, -1, 1)
+
+            harm = torch.arange(1, self.dim + 1, dtype=torch.float32, device=f0_in.device).reshape(1, 1, -1)
+            phase_inc = phase_inc * harm
+            if self.dim > 1:
+                rand_phase = torch.rand(1, 1, self.dim, device=f0_in.device)
+                rand_phase[..., 0] = 0.0
+                phase_inc = phase_inc + rand_phase
+            sine_waves = torch.sin(2.0 * math.pi * phase_inc) * self.sine_amp
+
+            uv_frame = (f0_in > self.voiced_threshold).float()
+            if u > 1:
+                uv = F.interpolate(
+                    uv_frame.transpose(2, 1), scale_factor=float(u), mode="nearest"
+                ).transpose(2, 1)
             else:
-                uv_up = uv_frame[:, 0]
-                f0_up = f0_raw[:, 0]
-            uv = (uv_up > 0.5).to(f0_up.dtype)
-            f0_clean = f0_up * uv
+                uv = uv_frame
             noise_amp = uv * self.noise_std + (1.0 - uv) * (self.sine_amp / 3.0)
-            noise = torch.randn_like(f0_clean) * noise_amp
-            phase = 2.0 * math.pi * torch.cumsum(f0_clean / self.samp_rate, dim=1)
-            waves = []
-            for i in range(self.dim):
-                waves.append(torch.sin(phase * (i + 1)) * (self.sine_amp / (i + 1)))
-            sine = torch.stack(waves, dim=-1) * uv.unsqueeze(-1) + noise.unsqueeze(-1)
+            noise = noise_amp * torch.randn_like(sine_waves)
+            sine = sine_waves * uv + noise
             dtype = self.l_linear.weight.dtype if hasattr(self, "l_linear") else sine.dtype
-        return sine.to(dtype), uv.to(dtype), noise.to(dtype)
+        return sine.to(dtype), uv.squeeze(-1).to(dtype), noise.to(dtype)
 
 
 class SourceModuleHnNSF(nn.Module):

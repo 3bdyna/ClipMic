@@ -1914,6 +1914,14 @@ class VoiceChangerWidget(QWidget):
             self._config["ai_voice_selected_rvc"] = voice_id
             entry = next((e for e in self._rvc_voices if e.get("id") == voice_id), None)
             self._set_mode_page(0)
+            if isinstance(entry, dict) and entry.get("catalog_id"):
+                sug_pitch = int(entry.get("suggested_pitch", 0) or 0)
+                if self._pitch_slider.value() != sug_pitch:
+                    self._pitch_slider.blockSignals(True)
+                    self._pitch_slider.setValue(sug_pitch)
+                    self._pitch_slider.blockSignals(False)
+                    self._config["ai_voice_pitch"] = sug_pitch
+                    self._render_pitch()
         self._active_voice_label = str((entry or {}).get("name") or "")
         self._persist()
         self._rebuild_rvc_rows()

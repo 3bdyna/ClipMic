@@ -1955,6 +1955,20 @@ def _first_file(directory: Path, pattern: str) -> Optional[Path]:
 # --------------------------------------------------------------------------------------
 # Voice library: RVC models (.pth/.zip)
 # --------------------------------------------------------------------------------------
+_CATALOG_SUGGESTED_PITCH: dict[str, int] = {
+    "fairuz": 8,
+    "nancy_ajram": 8,
+    "sherine": 8,
+    "elissa": 7,
+    "angham": 8,
+    "balqees": 8,
+    "spongebob": 6,
+    "patrick_star": -2,
+    "darth_vader": -4,
+    "morgan_freeman": -3,
+}
+
+
 def _rvc_entry(
     voice_id: str,
     name: str,
@@ -1962,13 +1976,15 @@ def _rvc_entry(
     index: Optional[Path],
     catalog_id: str = "",
 ) -> dict:
+    cid = str(catalog_id or "")
     return {
         "id": voice_id,
         "name": name,
         "pth_path": str(pth) if pth is not None else "",
         "index_path": str(index) if index is not None else "",
         "size_mb": round(_size_mb(pth) + _size_mb(index), 3),
-        "catalog_id": str(catalog_id or ""),
+        "catalog_id": cid,
+        "suggested_pitch": int(_CATALOG_SUGGESTED_PITCH.get(cid, 0)),
     }
 
 

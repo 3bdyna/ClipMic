@@ -1094,9 +1094,29 @@ class TestVoiceChangerUiSmoke(unittest.TestCase):
             MODEL_SR,
             RvcRealtimeEngine,
             _CONTENTVEC_HOP_16K,
+            _align_f0_frames,
             _build_hpf_sos,
+            _coarse_pitch,
             _sosfilt_cascade,
         )
+
+        # Official RVC coarse pitch MUST map unvoiced (0 Hz) frames to bin 1 (never untrained bin 0).
+        cp = _coarse_pitch(np.array([0.0, 20.0, 50.0, 180.0, 1100.0, 2000.0], dtype=np.float32))
+        self.assertEqual(int(cp[0]), 1)
+        self.assertEqual(int(cp[1]), 1)
+        self.assertGreaterEqual(int(cp.min()), 1)
+        self.assertLessEqual(int(cp.max()), 255)
+        self.assertGreater(int(cp[3]), int(cp[2]))
+
+        # F0 frame alignment must slice/pad without time-stretching frames.
+        f0_aligned = _align_f0_frames(np.array([100.0, 120.0, 140.0, 160.0], dtype=np.float32), 3)
+        self.assertEqual(f0_aligned.tolist(), [100.0, 120.0, 140.0])
+        f0_padded = _align_f0_frames(np.array([100.0, 120.0], dtype=np.float32), 4)
+        self.assertEqual(f0_padded.tolist(), [100.0, 120.0, 0.0, 0.0])
+
+        # Female / character Ready Voices carry smart suggested pitch offsets.
+        self.assertEqual(ai_runtime._CATALOG_SUGGESTED_PITCH.get("nancy_ajram"), 8)
+        self.assertEqual(ai_runtime._CATALOG_SUGGESTED_PITCH.get("banderitax", 0), 0)
 
         # 55 Hz 5th-order Butterworth HPF must suppress 25 Hz rumble and pass 220 Hz voice.
         sos = _build_hpf_sos()

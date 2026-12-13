@@ -40,8 +40,10 @@ MIC_TAP_READER_TIMEOUT_MS = 250
 
 _LIVE_CHUNK_FRAMES = 480  # 10 ms at 48 kHz
 _LIVE_CHUNK_SECONDS = _LIVE_CHUNK_FRAMES / float(RING_RATE)
+_LIVE_JITTER_PRIME_FRAMES = int(RING_RATE * 0.06)  # 60 ms jitter cushion prevents GPU-variance chops
 _LIVE_QUEUE_MAX_FRAMES = int(RING_RATE * 0.6)  # bound AI voice latency so it can never accumulate
-_LIVE_MONITOR_MAX_FRAMES = int(RING_RATE * 0.25)  # low-latency Hear-Myself queue
+_LIVE_MONITOR_PRIME_FRAMES = int(RING_RATE * 0.03)  # 30 ms Hear-Myself WASAPI cushion
+_LIVE_MONITOR_MAX_FRAMES = int(RING_RATE * 0.30)  # low-latency Hear-Myself queue
 
 
 def _tick64() -> int:
@@ -406,10 +408,13 @@ class MicInjector:
         self._live_buf_lock = threading.Lock()
         self._live_q: deque[np.ndarray] = deque()
         self._live_q_frames = 0
+        self._live_primed = False
+        self._live_last_sample = 0.0
         self._live_monitor_lock = threading.Lock()
         self._live_monitor_stream: Optional[sd.OutputStream] = None
         self._live_monitor_q: deque[np.ndarray] = deque()
         self._live_monitor_frames = 0
+        self._live_monitor_primed = False
         self._clip_data: Optional[np.ndarray] = None
         self._clip_pos = 0
         self._clip_gain = 1.0
@@ -774,6 +779,8 @@ class MicInjector:
         with self._live_buf_lock:
             self._live_q.clear()
             self._live_q_frames = 0
+            self._live_primed = False
+            self._live_last_sample = 0.0
         if was_live:
             try:
                 self._ring.set_idle()
@@ -838,6 +845,10 @@ class MicInjector:
         out = np.zeros(frames, dtype=np.float32)
         filled = 0
         with self._live_buf_lock:
+            if not self._live_primed:
+                if self._live_q_frames < _LIVE_JITTER_PRIME_FRAMES:
+                    return out
+                self._live_primed = True
             while filled < frames and self._live_q:
                 head = self._live_q[0]
                 need = frames - filled
@@ -851,79 +862,106 @@ class MicInjector:
                     self._live_q[0] = head[need:]
                     self._live_q_frames -= need
                     filled += need
+            if filled < frames:
+                # Smooth 4 ms fade-out on underrun instead of a hard zero chop,
+                # then re-prime the jitter cushion cleanly.
+                last = float(out[filled - 1]) if filled > 0 else self._live_last_sample
+                rem = frames - filled
+                fade_n = min(rem, 192)
+                if fade_n > 0 and abs(last) > 1e-5:
+                    out[filled:filled + fade_n] = last * np.linspace(1.0, 0.0, fade_n, dtype=np.float32)
+                self._live_primed = False
+                self._live_last_sample = 0.0
+            else:
+                self._live_last_sample = float(out[-1]) if frames > 0 else 0.0
         return out
 
     def _live_mix_loop(self, stop_evt: threading.Event) -> None:
         """10 ms real-time pacer: AI voice + soundboard overlay -> APO ring (+ monitor)."""
+        # Request 1 ms Windows multimedia timer precision so stop_evt.wait(0.01)
+        # doesn't quantize to 15.6 ms and starve the WASAPI output stream.
+        timer_set = False
+        try:
+            if ctypes.windll.winmm.timeBeginPeriod(1) == 0:
+                timer_set = True
+        except Exception:
+            timer_set = False
         t0 = time.perf_counter()
         blocks = 0
         ring_ok = False
         prefilled = False
-        while not stop_evt.is_set():
-            if self.apo_installed and (not ring_ok or blocks % 100 == 0):
-                try:
-                    ring_ok = bool(self._ring.ensure_open())
-                except Exception:
-                    ring_ok = False
-            if ring_ok and not prefilled:
-                try:
-                    # Pre-fill 50 ms lead silence so ClipMicAPO latches MODE_REPLACE on block 0.
-                    self._ring.write_samples(
-                        np.zeros(2400, dtype=np.float32),
-                        enabled=1, mode=MODE_REPLACE, gain=1.0, mic_gain=0.0,
-                    )
-                    prefilled = True
-                except Exception:
-                    ring_ok = False
+        try:
+            while not stop_evt.is_set():
+                if self.apo_installed and (not ring_ok or blocks % 100 == 0):
+                    try:
+                        ring_ok = bool(self._ring.ensure_open())
+                    except Exception:
+                        ring_ok = False
+                if ring_ok and not prefilled:
+                    try:
+                        # Pre-fill 50 ms lead silence so ClipMicAPO latches MODE_REPLACE on block 0.
+                        self._ring.write_samples(
+                            np.zeros(2400, dtype=np.float32),
+                            enabled=1, mode=MODE_REPLACE, gain=1.0, mic_gain=0.0,
+                        )
+                        prefilled = True
+                    except Exception:
+                        ring_ok = False
 
-            mixed = self._take_live_samples(_LIVE_CHUNK_FRAMES)
-            clip_block, done_cb = self._take_live_clip_block(_LIVE_CHUNK_FRAMES)
-            if clip_block is not None and clip_block.size > 0:
-                if clip_block.size == mixed.size:
-                    mixed = mixed + clip_block
+                mixed = self._take_live_samples(_LIVE_CHUNK_FRAMES)
+                clip_block, done_cb = self._take_live_clip_block(_LIVE_CHUNK_FRAMES)
+                if clip_block is not None and clip_block.size > 0:
+                    if clip_block.size == mixed.size:
+                        mixed = mixed + clip_block
+                    else:
+                        mixed = mixed.copy()
+                        mixed[:clip_block.size] += clip_block
+
+                peak = float(np.max(np.abs(mixed))) if mixed.size else 0.0
+                if peak > 0.98:
+                    mixed = np.tanh(mixed).astype(np.float32)
                 else:
-                    mixed = mixed.copy()
-                    mixed[:clip_block.size] += clip_block
+                    mixed = np.clip(mixed, -1.0, 1.0).astype(np.float32, copy=False)
 
-            peak = float(np.max(np.abs(mixed))) if mixed.size else 0.0
-            if peak > 0.98:
-                mixed = np.tanh(mixed).astype(np.float32)
-            else:
-                mixed = np.clip(mixed, -1.0, 1.0).astype(np.float32, copy=False)
+                if ring_ok:
+                    try:
+                        # MODE_REPLACE + mic_gain=0 => pure injected voice, no dry mic leak.
+                        self._ring.write_samples(
+                            mixed, enabled=1, mode=MODE_REPLACE, gain=1.0, mic_gain=0.0
+                        )
+                    except Exception as exc:
+                        _log.debug("Live Voice ring write failed: %s", exc)
+                        ring_ok = False
 
-            if ring_ok:
+                with self._live_lock:
+                    want_monitor = self._live_monitor
+                    monitor_vol = self._live_monitor_volume
+                if want_monitor:
+                    try:
+                        self._push_live_monitor(np.clip(mixed * monitor_vol, -1.0, 1.0))
+                    except Exception:
+                        pass
+
+                if done_cb is not None:
+                    try:
+                        done_cb()
+                    except Exception:
+                        pass
+
+                blocks += 1
+                target = t0 + blocks * _LIVE_CHUNK_SECONDS
+                wait = target - time.perf_counter()
+                if wait > 0.001:
+                    stop_evt.wait(min(wait, 0.05))
+                elif wait < -0.25:
+                    # Major stall: resync pacing instead of burst-filling the ring.
+                    t0 = time.perf_counter() - blocks * _LIVE_CHUNK_SECONDS
+        finally:
+            if timer_set:
                 try:
-                    # MODE_REPLACE + mic_gain=0 => pure injected voice, no dry mic leak.
-                    self._ring.write_samples(
-                        mixed, enabled=1, mode=MODE_REPLACE, gain=1.0, mic_gain=0.0
-                    )
-                except Exception as exc:
-                    _log.debug("Live Voice ring write failed: %s", exc)
-                    ring_ok = False
-
-            with self._live_lock:
-                want_monitor = self._live_monitor
-                monitor_vol = self._live_monitor_volume
-            if want_monitor:
-                try:
-                    self._push_live_monitor(np.clip(mixed * monitor_vol, -1.0, 1.0))
+                    ctypes.windll.winmm.timeEndPeriod(1)
                 except Exception:
                     pass
-
-            if done_cb is not None:
-                try:
-                    done_cb()
-                except Exception:
-                    pass
-
-            blocks += 1
-            target = t0 + blocks * _LIVE_CHUNK_SECONDS
-            wait = target - time.perf_counter()
-            if wait > 0.001:
-                stop_evt.wait(min(wait, 0.05))
-            elif wait < -0.25:
-                # Major stall: resync pacing instead of burst-filling the ring.
-                t0 = time.perf_counter() - blocks * _LIVE_CHUNK_SECONDS
 
     def _push_live_monitor(self, block: np.ndarray) -> None:
         block = np.ascontiguousarray(block, dtype=np.float32)
@@ -953,10 +991,16 @@ class MicInjector:
         with self._live_monitor_lock:
             if self._live_monitor_stream is not None:
                 return True
+            self._live_monitor_primed = False
 
         def callback(outdata, frames, _time_info, _status):
             filled = 0
             with self._live_monitor_lock:
+                if not self._live_monitor_primed:
+                    if self._live_monitor_frames < _LIVE_MONITOR_PRIME_FRAMES:
+                        outdata.fill(0)
+                        return
+                    self._live_monitor_primed = True
                 while filled < frames and self._live_monitor_q:
                     head = self._live_monitor_q[0]
                     need = frames - filled
@@ -970,8 +1014,9 @@ class MicInjector:
                         self._live_monitor_q[0] = head[need:]
                         self._live_monitor_frames -= need
                         filled += need
-            if filled < frames:
-                outdata[filled:].fill(0)
+                if filled < frames:
+                    outdata[filled:].fill(0)
+                    self._live_monitor_primed = False
 
         stream: Optional[sd.OutputStream] = None
         try:

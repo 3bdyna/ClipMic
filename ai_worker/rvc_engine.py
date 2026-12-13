@@ -263,6 +263,13 @@ class RvcRealtimeEngine:
                 self._f0_method = "fcpe"
             self._buf16 = np.zeros(0, dtype=np.float32)
             self._ready = True
+            # Warm up pitch extractor + CUDA kernels at the exact fixed streaming
+            # window size so even Block 0 runs at steady-state speed (~60 ms).
+            try:
+                warm_len = int(MODEL_SR * float(np.clip(self._extra_time_s + (self._block_ms / 1000.0) + 0.065, 0.25, 6.0)))
+                self._infer_window(np.zeros(warm_len, dtype=np.float32))
+            except Exception as exc:
+                _log.debug("[rvc] warmup skipped: %s", exc)
 
         _log.info(
             "[rvc] loaded %s (sr=%d f0=%s device=%s fp16=%s keys=%d skipped=%d)",
@@ -304,14 +311,37 @@ class RvcRealtimeEngine:
                 value = _as_float(params.get("extra_time_s"), self._extra_time_s)
                 self._extra_time_s = float(np.clip(value, 0.0, 5.0))
 
-    def process_chunk_48k(self, chunk_48k: np.ndarray) -> np.ndarray:
-        """Convert one 48 kHz block, returning exactly the same sample count."""
+    def prime_context_48k(self, chunk_48k: np.ndarray) -> None:
+        """Append dry mic audio to the rolling 16 kHz context without running GPU."""
         chunk = np.ascontiguousarray(np.asarray(chunk_48k, dtype=np.float32).reshape(-1))
         if chunk.size == 0:
-            return chunk
+            return
+        with self._lock:
+            wav16 = resample_audio(chunk, STREAM_SR, MODEL_SR)
+            self._buf16 = (
+                np.concatenate([self._buf16, wav16]).astype(np.float32, copy=False)
+                if self._buf16.size else wav16.astype(np.float32, copy=False)
+            )
+            block_s = max(self._block_ms / 1000.0, 0.01)
+            window = int(MODEL_SR * float(np.clip(self._extra_time_s + block_s + 0.05, 0.15, 6.0)))
+            if self._buf16.size > window:
+                self._buf16 = np.ascontiguousarray(self._buf16[-window:])
+
+    def process_chunk_48k_sola(self, chunk_48k: np.ndarray, extra_out_samples: int = 0) -> np.ndarray:
+        """Convert one 48 kHz block, returning ``len(chunk) + extra_out_samples`` continuous frames.
+
+        The leading ``extra_out_samples`` frames are real overlapping audio from the
+        preceding tail of the same RVC window so :meth:`SolaCrossfader.process_overlap`
+        can phase-lock and Hann-blend two real speech waveforms with zero RMS dip.
+        """
+        chunk = np.ascontiguousarray(np.asarray(chunk_48k, dtype=np.float32).reshape(-1))
+        extra = max(0, int(extra_out_samples))
+        target_len = int(chunk.size) + extra
+        if chunk.size == 0:
+            return np.zeros(0, dtype=np.float32)
         with self._lock:
             if not self._ready or self._model is None:
-                return np.zeros_like(chunk)
+                return np.zeros(target_len, dtype=np.float32)
 
             wav16 = resample_audio(chunk, STREAM_SR, MODEL_SR)
             self._buf16 = (
@@ -319,26 +349,55 @@ class RvcRealtimeEngine:
                 if self._buf16.size else wav16.astype(np.float32, copy=False)
             )
             block_s = max(self._block_ms / 1000.0, 0.01)
-            window = int(MODEL_SR * float(np.clip(self._extra_time_s + block_s, 0.05, 6.0)))
+            extra_s = extra / float(STREAM_SR)
+            window = int(
+                MODEL_SR * float(np.clip(self._extra_time_s + block_s + extra_s + 0.04, 0.25, 6.0))
+            )
+            # Always keep a fixed-size rolling window (left zero-padded until full)
+            # so PyTorch/cuDNN never re-allocates or stalls on growing shapes on blocks 0..4.
             if self._buf16.size > window:
                 self._buf16 = np.ascontiguousarray(self._buf16[-window:])
+            elif self._buf16.size < window:
+                self._buf16 = np.ascontiguousarray(
+                    np.pad(self._buf16, (window - self._buf16.size, 0)), dtype=np.float32
+                )
 
             try:
                 audio = self._infer_window(self._buf16)
             except Exception as exc:
                 _log.warning("[rvc] inference failed: %s", exc)
                 self._buf16 = np.zeros(0, dtype=np.float32)
-                return np.zeros_like(chunk)
+                return np.zeros(target_len, dtype=np.float32)
 
-            need = max(1, int(round(wav16.size * self._tgt_sr / float(MODEL_SR))))
-            tail = audio[-need:] if audio.size > need else audio
-            out = resample_audio(tail, self._tgt_sr, STREAM_SR)
-            if out.size < chunk.size:
-                out = np.pad(out, (chunk.size - out.size, 0))
-            elif out.size > chunk.size:
-                out = out[-chunk.size:]
+            # Resample with a 20 ms left guard margin so polyphase filtering never
+            # rings or clicks at the start of the returned SOLA region.
+            need_tgt = max(1, int(round(target_len * self._tgt_sr / float(STREAM_SR))))
+            guard_tgt = int(round(0.020 * self._tgt_sr))
+            slice_tgt = min(audio.size, need_tgt + guard_tgt)
+            seg = audio[-slice_tgt:] if slice_tgt > 0 else audio
+            resamp = resample_audio(seg, self._tgt_sr, STREAM_SR)
+            if resamp.size >= target_len:
+                out = resamp[-target_len:]
+            else:
+                out = np.pad(resamp, (target_len - resamp.size, 0))
+
+            # Subtle RMS envelope matching (rms_mix_rate=0.25) keeps natural dynamics
+            # and prevents vocoder buzz during soft syllables/pauses.
+            in_rms = float(np.sqrt(np.mean(np.square(chunk, dtype=np.float64))))
+            out_tail = out[-chunk.size:]
+            out_rms = float(np.sqrt(np.mean(np.square(out_tail, dtype=np.float64))))
+            if out_rms > 1e-4:
+                ref_rms = max(in_rms * 2.5, 0.01)
+                ratio = min(ref_rms / out_rms, 1.5)
+                gain = float(np.power(ratio, 0.25))
+                out = out * gain
+
             out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
             return np.ascontiguousarray(soft_limit(out, 0.98), dtype=np.float32)
+
+    def process_chunk_48k(self, chunk_48k: np.ndarray) -> np.ndarray:
+        """Convert one 48 kHz block, returning exactly the same sample count."""
+        return self.process_chunk_48k_sola(chunk_48k, extra_out_samples=0)
 
     def convert_file(self, src_wav: Path, dst_wav: Path) -> None:
         """Offline conversion using 4 s windows with a 0.5 s crossfade."""
@@ -485,7 +544,15 @@ class RvcRealtimeEngine:
     def _content_features(self, wav16: np.ndarray):
         torch = self._torch
         hubert = self._ensure_hubert()
-        tensor = torch.from_numpy(np.ascontiguousarray(wav16, dtype=np.float32)).unsqueeze(0)
+        arr = np.ascontiguousarray(wav16, dtype=np.float32)
+        # Normalize quiet headset mics into ContentVec's sweet-spot RMS (~0.12)
+        # without ever amplifying pure room silence.
+        rms = float(np.sqrt(np.mean(np.square(arr, dtype=np.float64))))
+        if rms > 3e-4:
+            scale = min(8.0, 0.12 / rms)
+            if scale > 1.05:
+                arr = np.clip(arr * scale, -0.98, 0.98).astype(np.float32, copy=False)
+        tensor = torch.from_numpy(arr).unsqueeze(0)
         tensor = tensor.to(self.device)
         if self._dtype == torch.float16:
             tensor = tensor.half()

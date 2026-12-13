@@ -376,6 +376,8 @@ class AiWorker:
         self._lock = threading.RLock()
         self._active = False
         self._speaking = False
+        self._was_speaking = False
+        self._pre_roll = np.zeros(0, dtype=np.float32)
         self._audio_stop = threading.Event()
         self._audio_thread: Optional[threading.Thread] = None
         self._shutdown = False
@@ -526,6 +528,8 @@ class AiWorker:
             except Exception:
                 pass
         self._speaking = False
+        self._was_speaking = False
+        self._pre_roll = np.zeros(0, dtype=np.float32)
 
     # ------------------------------------------------------------------
     # engine lifecycle
@@ -591,6 +595,9 @@ class AiWorker:
             raise ValueError("voice_path is required")
         path = Path(voice_path)
         index = Path(index_path) if index_path else None
+        # Apply active preset block_ms/extra_time_s BEFORE load_voice so the
+        # CUDA warmup runs at the exact fixed streaming tensor shape.
+        engine.update_params(dict(self._params))
         engine.load_voice(
             path,
             index,
@@ -651,26 +658,53 @@ class AiWorker:
         speaking = True
         if vad is not None:
             speaking, _prob = vad.process_16k(chunk_16k, threshold=self._vad_threshold())
+        was_speaking = self._was_speaking
         self._speaking = bool(speaking)
+        self._was_speaking = bool(speaking)
 
+        n = int(block.size)
         engine = self._current_engine()
         if not speaking or engine is None:
-            # 0% GPU usage while the user is silent: emit pure silence.
-            self._write_out(np.zeros(int(block.size), dtype=np.float32))
+            # Keep a rolling 200 ms dry pre-roll so the first syllable of the next
+            # sentence has full acoustic context with 0% GPU usage while silent.
+            max_pre = int(SAMPLE_RATE * 0.20)
+            self._pre_roll = (
+                np.concatenate((self._pre_roll, block))[-max_pre:]
+                if self._pre_roll.size
+                else block[-max_pre:].copy()
+            )
+            if was_speaking:
+                tail = self._sola.fade_out_tail(n)
+                self._write_out(soft_limit(tail, _LIMITER_CEILING))
+            else:
+                self._write_out(np.zeros(n, dtype=np.float32))
             return bool(speaking), 0.0
 
-        started = time.perf_counter()
-        converted = engine.process_chunk_48k(block)
-        infer_ms = (time.perf_counter() - started) * 1000.0
+        # Transitioning from silence -> speech: prime engine context with dry pre-roll.
+        if not was_speaking and self._pre_roll.size > 0 and hasattr(engine, "prime_context_48k"):
+            try:
+                engine.prime_context_48k(self._pre_roll)
+            except Exception:
+                pass
+            self._pre_roll = np.zeros(0, dtype=np.float32)
 
-        arr = np.asarray(converted, dtype=np.float32).reshape(-1)
-        n = int(block.size)
-        if arr.size < n:
-            arr = np.pad(arr, (0, n - arr.size))
-        elif arr.size > n:
-            arr = arr[:n]
-        arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
-        arr = self._sola.process(arr)
+        started = time.perf_counter()
+        if hasattr(engine, "process_chunk_48k_sola"):
+            extra = self._sola.extra_samples
+            ext = engine.process_chunk_48k_sola(block, extra_out_samples=extra)
+            infer_ms = (time.perf_counter() - started) * 1000.0
+            arr = self._sola.process_overlap(ext, n)
+        else:
+            converted = engine.process_chunk_48k(block)
+            infer_ms = (time.perf_counter() - started) * 1000.0
+            arr = np.asarray(converted, dtype=np.float32).reshape(-1)
+            if arr.size < n:
+                arr = np.pad(arr, (0, n - arr.size))
+            elif arr.size > n:
+                arr = arr[:n]
+            arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+            arr = self._sola.process(arr)
+
         arr = soft_limit(arr, _LIMITER_CEILING)
         self._write_out(arr)
         return True, infer_ms

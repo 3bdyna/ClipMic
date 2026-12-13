@@ -454,14 +454,24 @@ class SineGen(nn.Module):
 
     def forward(self, f0: Any, upp: int = 1) -> Tuple[Any, Any, Any]:
         with torch.no_grad():
-            f0 = f0.float()[:, None]
+            f0_raw = f0.float()[:, None]
+            uv_frame = (f0_raw > self.voiced_threshold).float()
             if upp and int(upp) > 1:
-                f0 = F.interpolate(f0, scale_factor=int(upp), mode="nearest")
-            f0 = f0[:, 0]
-            uv = (f0 > self.voiced_threshold).to(f0.dtype)
+                uv_up = F.interpolate(uv_frame, scale_factor=int(upp), mode="nearest")[:, 0]
+                if f0_raw.shape[-1] >= 2:
+                    f0_up = F.interpolate(
+                        f0_raw, scale_factor=int(upp), mode="linear", align_corners=False
+                    )[:, 0]
+                else:
+                    f0_up = F.interpolate(f0_raw, scale_factor=int(upp), mode="nearest")[:, 0]
+            else:
+                uv_up = uv_frame[:, 0]
+                f0_up = f0_raw[:, 0]
+            uv = (uv_up > 0.5).to(f0_up.dtype)
+            f0_clean = f0_up * uv
             noise_amp = uv * self.noise_std + (1.0 - uv) * (self.sine_amp / 3.0)
-            noise = torch.randn_like(f0) * noise_amp
-            phase = 2.0 * math.pi * torch.cumsum(f0 / self.samp_rate, dim=1)
+            noise = torch.randn_like(f0_clean) * noise_amp
+            phase = 2.0 * math.pi * torch.cumsum(f0_clean / self.samp_rate, dim=1)
             waves = []
             for i in range(self.dim):
                 waves.append(torch.sin(phase * (i + 1)) * (self.sine_amp / (i + 1)))

@@ -1042,6 +1042,17 @@ def is_ai_pack_installed() -> bool:
 # --------------------------------------------------------------------------------------
 def _child_env() -> dict[str, str]:
     env = dict(os.environ)
+    for var in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "TCL_LIBRARY", "TK_LIBRARY"):
+        env.pop(var, None)
+    if paths.is_frozen():
+        bundle_norm = os.path.normcase(os.path.normpath(str(paths.bundle_dir())))
+        path_val = env.get("PATH", "")
+        if path_val:
+            cleaned = [
+                p for p in path_val.split(os.pathsep)
+                if p and os.path.normcase(os.path.normpath(p)) != bundle_norm
+            ]
+            env["PATH"] = os.pathsep.join(cleaned)
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.setdefault("PYTHONUTF8", "1")
     env.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")

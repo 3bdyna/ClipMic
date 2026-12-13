@@ -210,16 +210,22 @@ class AiVoiceClient:
         cmd.extend(str(arg) for arg in (extra_args or []))
 
         env = dict(os.environ)
+        for var in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "TCL_LIBRARY", "TK_LIBRARY"):
+            env.pop(var, None)
+        if paths.is_frozen():
+            bundle_norm = os.path.normcase(os.path.normpath(str(paths.bundle_dir())))
+            path_val = env.get("PATH", "")
+            if path_val:
+                cleaned = [
+                    p for p in path_val.split(os.pathsep)
+                    if p and os.path.normcase(os.path.normpath(p)) != bundle_norm
+                ]
+                env["PATH"] = os.pathsep.join(cleaned)
         env.setdefault("PYTHONUTF8", "1")
         env.setdefault("PYTHONIOENCODING", "utf-8")
         env.setdefault("PYTHONUNBUFFERED", "1")
         env.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
         env.setdefault("DO_NOT_TRACK", "1")
-        bundle = str(paths.bundle_dir())
-        parts = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
-        if bundle not in parts:
-            parts.insert(0, bundle)
-        env["PYTHONPATH"] = os.pathsep.join(parts)
 
         try:
             proc = subprocess.Popen(
@@ -232,7 +238,7 @@ class AiVoiceClient:
                 errors="replace",
                 bufsize=1,
                 creationflags=_CREATE_NO_WINDOW,
-                cwd=str(paths.bundle_dir()),
+                cwd=str(paths.ai_dir()),
                 env=env,
             )
         except (OSError, ValueError) as exc:

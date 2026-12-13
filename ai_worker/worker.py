@@ -68,7 +68,9 @@ def _isolate_protocol_stream() -> None:
 _SCRIPT_DIR = Path(__file__).resolve().parent
 _ROOT_DIR = _SCRIPT_DIR.parent
 if str(_ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(_ROOT_DIR))
+    # Append (never insert at 0) so the isolated AI venv's site-packages always
+    # win over ClipMic's frozen PyInstaller _internal directory.
+    sys.path.append(str(_ROOT_DIR))
 
 import numpy as np  # noqa: E402  (import order is intentional)
 

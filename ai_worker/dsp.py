@@ -80,6 +80,7 @@ class SileroVadGate:
         self._version = 0
         self._onnx_available = False
         self._state = None
+        self._context = None
         self._h = None
         self._c = None
         self._sr_input = None
@@ -132,6 +133,8 @@ class SileroVadGate:
             if "state" in names:
                 self._version = 5
                 self._state = np.zeros((2, 1, 128), dtype=np.float32)
+                ctx_len = 64 if self.sample_rate == 16000 else 32
+                self._context = np.zeros((1, ctx_len), dtype=np.float32)
             elif "h" in names and "c" in names:
                 self._version = 4
                 self._h = np.zeros((2, 1, 64), dtype=np.float32)
@@ -162,9 +165,16 @@ class SileroVadGate:
         inp = np.ascontiguousarray(frame, dtype=np.float32).reshape(1, -1)
         try:
             if self._version == 5:
+                # Official Silero VAD v5 requires prepending 64 context samples
+                # at 16 kHz (576 total) and rolling the last 64 into the next frame.
+                ctx_len = 64 if self.sample_rate == 16000 else 32
+                if self._context is None or self._context.shape != (1, ctx_len):
+                    self._context = np.zeros((1, ctx_len), dtype=np.float32)
+                inp_v5 = np.concatenate((self._context, inp), axis=1)
+                self._context = inp_v5[:, -ctx_len:].copy()
                 out = self._session.run(
                     None,
-                    {"input": inp, "state": self._state, "sr": self._sr_input},
+                    {"input": inp_v5, "state": self._state, "sr": self._sr_input},
                 )
                 self._state = np.asarray(out[1], dtype=np.float32)
             else:
@@ -204,10 +214,15 @@ class SileroVadGate:
     def process_16k(
         self,
         chunk_16k: np.ndarray,
-        threshold: float = 0.45,
-        hangover_ms: float = 250.0,
+        threshold: float = 0.35,
+        hangover_ms: float = 350.0,
     ) -> Tuple[bool, float]:
         """Run VAD over a 16 kHz chunk, returning ``(is_speaking, probability)``."""
+        if float(threshold) <= 0.01:
+            self._speaking = True
+            self._prob = 1.0
+            self._last_voice_t = time.monotonic()
+            return True, 1.0
         now = time.monotonic()
         chunk = np.asarray(chunk_16k, dtype=np.float32).reshape(-1)
         if chunk.size:
@@ -244,6 +259,8 @@ class SileroVadGate:
         self._noise_floor_db = -65.0
         if self._version == 5:
             self._state = np.zeros((2, 1, 128), dtype=np.float32)
+            ctx_len = 64 if self.sample_rate == 16000 else 32
+            self._context = np.zeros((1, ctx_len), dtype=np.float32)
         elif self._version == 4:
             self._h = np.zeros((2, 1, 64), dtype=np.float32)
             self._c = np.zeros((2, 1, 64), dtype=np.float32)

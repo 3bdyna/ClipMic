@@ -553,10 +553,11 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "ai.tips_btn": "? Tips",
         "ai.tips_tooltip": "Quick guide: RVC vs Instant Clone & how to get the best voice quality",
         "ai.tips_body": (
-            "<b>RVC Pro:</b> Pre-trained voice packs (.pth/.zip) — fastest (~100–160 ms), handles laughing &amp; yelling, great in Arabic &amp; English. Pick any pack from <b>Ready Voices</b> or drop your own.<br>"
-            "<b>Voice Clone:</b> Drop <b>8–15 seconds</b> of clean talking (no background music, no overlapping voices, normal volume). Same language (Arabic → Arabic) sounds most natural.<br>"
-            "<b>Pitch Tip:</b> Match your voice range to the target (<b>+4 to +8 st</b> for higher/female/cartoon voices, <b>-3 to -6 st</b> for deep voices).<br>"
-            "<b>Live vs. Soundboard:</b> Use 4–6 diffusion steps for fast live chat, or <b>Clone Selected Clip</b> for max quality."
+            "<div dir='ltr' align='left'>"
+            "<b>• Ready Voices (RVC):</b> Fastest for gaming &amp; Discord — pick any voice and talk!<br>"
+            "<b>• Voice Clone:</b> Drop a clean <b>10-second</b> clip of one person talking (no music).<br>"
+            "<b>• Pitch Tip:</b> Move <b>Pitch up (+4 to +8)</b> for higher voices, or <b>down (-3 to -6)</b> for deeper voices."
+            "</div>"
         ),
         "ai.rename_empty": "Name cannot be empty.",
         "ai.rename_prompt": "Enter a new name for this voice:",
@@ -1112,10 +1113,11 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "ai.tips_btn": "؟ نصائح",
         "ai.tips_tooltip": "دليل سريع: الفرق بين RVC والاستنساخ الفوري وكيف تحصل على أفضل جودة صوت",
         "ai.tips_body": (
-            "<b>RVC احترافي:</b> أصوات مدرّبة جاهزة (.pth/.zip) — الأسرع (~100–160 مللي ثانية)، ممتازة للصراخ والضحك واللعب بالعربي والإنجليزي. اختر أي صوت من <b>أصوات جاهزة</b> أو أسقط ملفك.<br>"
-            "<b>استنساخ الصوت:</b> أسقط مقطعاً نقياً بطول <b>8 إلى 15 ثانية</b> من كلام واضح (بدون موسيقى أو أصوات متداخلة). نفس اللغة (عربي ← عربي) تعطي أفضل واقعية.<br>"
-            "<b>سر الحدة (Pitch):</b> طابق طبقة صوتك مع الهدف (<b>+4 إلى +8</b> لصوت أنعم/نسائي/كرتوني، و<b>-3 إلى -6</b> لصوت أعمق).<br>"
-            "<b>مباشر ضد لوحة الأصوات:</b> أبقِ خطوات الانتشار على 4–6 للمحادثة السريعة، واستخدم <b>استنساخ المقطع المحدد</b> لأعلى جودة ممكنة."
+            "<div dir='rtl' align='right'>"
+            "<b>• الأصوات الجاهزة:</b> الأسرع للألعاب وديسكورد — اختر أي صوت جاهز وابدأ الكلام فوراً.<br>"
+            "<b>• استنساخ الصوت:</b> اختر مقطعاً صافياً مدته <b>10 ثوانٍ</b> لشخص واحد يتكلم بدون موسيقى.<br>"
+            "<b>• نصيحة الحدة:</b> ارفع <b>الحدة</b> للأصوات الناعمة أو الكرتونية، واخفضها للأصوات العميقة."
+            "</div>"
         ),
         "ai.rename_empty": "لا يمكن أن يكون الاسم فارغاً.",
         "ai.rename_prompt": "أدخل اسماً جديداً لهذا الصوت:",

@@ -1009,7 +1009,7 @@ class TestVoiceChangerUiSmoke(unittest.TestCase):
             self.assertTrue(widget._tips_panel.isHidden())
             widget._tips_btn.setChecked(True)
             self.assertFalse(widget._tips_panel.isHidden())
-            self.assertIn("8–15", widget._tips_lbl.text())
+            self.assertIn("10-second", widget._tips_lbl.text())
             widget._tips_btn.setChecked(False)
             self.assertTrue(widget._tips_panel.isHidden())
 

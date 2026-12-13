@@ -470,9 +470,10 @@ class RvcRealtimeEngine:
         try:
             scores, ids = self._index.search(np.ascontiguousarray(arr, dtype=np.float32), 8)
             valid = (ids >= 0).all(axis=1) & np.isfinite(scores).all(axis=1)
-            weight = 1.0 / np.square(np.maximum(scores, 1e-6))
+            safe_scores = np.clip(scores.astype(np.float64), 1e-4, 1e6)
+            weight = 1.0 / np.square(safe_scores)
             weight = np.where(valid[:, None], weight, 0.0)
-            weight = weight / np.maximum(weight.sum(axis=1, keepdims=True), 1e-9)
+            weight = (weight / np.maximum(weight.sum(axis=1, keepdims=True), 1e-12)).astype(np.float32)
             neighbors = self._index_vectors[np.maximum(ids, 0)]
             blended = np.einsum("bk,bkc->bc", weight, neighbors).astype(np.float32)
             rate = float(self._index_rate)

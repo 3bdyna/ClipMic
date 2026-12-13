@@ -93,12 +93,18 @@ ALLOWED_DOWNLOAD_HOSTS: frozenset[str] = frozenset(
         "cdn-lfs.hf.co",
         "cdn-lfs-us-1.hf.co",
         "cdn-lfs-eu-1.hf.co",
+        "us.aws.cdn.hf.co",
+        "eu.aws.cdn.hf.co",
         "cas-bridge.xethub.hf.co",
+        "transfer.xethub.hf.co",
         "download.pytorch.org",
+        "download-r2.pytorch.org",
         "pypi.org",
         "files.pythonhosted.org",
     }
 )
+# Official regional CDN/XetHub subdomains owned exclusively by Hugging Face.
+ALLOWED_DOWNLOAD_HOST_SUFFIXES: tuple[str, ...] = (".hf.co",)
 
 _UV_WINDOWS_ZIP_URL = (
     "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip"
@@ -106,6 +112,7 @@ _UV_WINDOWS_ZIP_URL = (
 
 _TORCH_PACKAGES = ("torch", "torchaudio")
 _AI_PACKAGES = (
+    "truststore",
     "onnxruntime",
     "transformers",
     "safetensors",
@@ -661,7 +668,10 @@ def _validate_download_url(url: str) -> str:
         raise UntrustedDownloadError(f"Refused download URL with invalid host: {url}")
     if parsed.netloc.lower() not in (host, f"{host}:443"):
         raise UntrustedDownloadError(f"Refused download URL with mismatched netloc: {url}")
-    if host not in ALLOWED_DOWNLOAD_HOSTS:
+    if host not in ALLOWED_DOWNLOAD_HOSTS and not any(
+        host.endswith(suffix) and len(host) > len(suffix)
+        for suffix in ALLOWED_DOWNLOAD_HOST_SUFFIXES
+    ):
         raise UntrustedDownloadError(f"Refused download from untrusted host: {host}")
     if not parsed.path or not parsed.path.startswith("/") or parsed.path.strip("/") == "":
         raise UntrustedDownloadError(f"Refused download URL without a valid resource path: {url}")
@@ -759,58 +769,98 @@ def _download_file(
     if _is_cancelled(cancel_event):
         raise AiPackCancelled("Download cancelled.")
 
-    digest = hashlib.sha256()
-    downloaded = 0
-    try:
-        with _open_trusted_url(url, timeout=timeout_s) as resp:
-            header_len = resp.headers.get("Content-Length") if resp.headers else None
-            try:
-                total = int(header_len) if header_len is not None else 0
-            except (TypeError, ValueError):
-                total = 0
-            total = max(0, total)
-            if total > _MAX_DOWNLOAD_BYTES:
-                raise AiPackError("Download exceeds the maximum allowed size.")
-
-            with part.open("wb") as fh:
-                while True:
-                    if _is_cancelled(cancel_event):
-                        raise AiPackCancelled("Download cancelled.")
-                    chunk = resp.read(_DOWNLOAD_CHUNK)
-                    if not chunk:
-                        break
-                    downloaded += len(chunk)
-                    if downloaded > _MAX_DOWNLOAD_BYTES:
-                        raise AiPackError("Download exceeded the maximum allowed size.")
-                    fh.write(chunk)
-                    digest.update(chunk)
-                    if progress_cb is not None:
-                        try:
-                            progress_cb(downloaded, total)
-                        except Exception:
-                            pass
-
+    max_attempts = 3
+    last_exc: Optional[BaseException] = None
+    for attempt in range(1, max_attempts + 1):
         if _is_cancelled(cancel_event):
             raise AiPackCancelled("Download cancelled.")
-        if downloaded <= 0:
-            raise AiPackError(f"Downloaded file is empty: {url}")
-
-        if expected:
-            actual = digest.hexdigest()
-            if not hmac.compare_digest(actual, expected):
-                raise AiPackError(
-                    f"SHA-256 mismatch for {dst.name}: expected {expected}, got {actual}."
-                )
-
-        os.replace(part, dst)
-        return dst
-    except BaseException:
+        digest = hashlib.sha256()
+        downloaded = 0
         try:
-            if part.exists():
-                part.unlink()
-        except OSError:
-            pass
-        raise
+            with _open_trusted_url(url, timeout=timeout_s) as resp:
+                header_len = resp.headers.get("Content-Length") if resp.headers else None
+                try:
+                    total = int(header_len) if header_len is not None else 0
+                except (TypeError, ValueError):
+                    total = 0
+                total = max(0, total)
+                if total > _MAX_DOWNLOAD_BYTES:
+                    raise AiPackError("Download exceeds the maximum allowed size.")
+
+                with part.open("wb") as fh:
+                    while True:
+                        if _is_cancelled(cancel_event):
+                            raise AiPackCancelled("Download cancelled.")
+                        chunk = resp.read(_DOWNLOAD_CHUNK)
+                        if not chunk:
+                            break
+                        downloaded += len(chunk)
+                        if downloaded > _MAX_DOWNLOAD_BYTES:
+                            raise AiPackError("Download exceeded the maximum allowed size.")
+                        fh.write(chunk)
+                        digest.update(chunk)
+                        if progress_cb is not None:
+                            try:
+                                progress_cb(downloaded, total)
+                            except Exception:
+                                pass
+
+            if _is_cancelled(cancel_event):
+                raise AiPackCancelled("Download cancelled.")
+            if downloaded <= 0:
+                raise AiPackError(f"Downloaded file is empty: {url}")
+
+            if expected:
+                actual = digest.hexdigest()
+                if not hmac.compare_digest(actual, expected):
+                    raise AiPackError(
+                        f"SHA-256 mismatch for {dst.name}: expected {expected}, got {actual}."
+                    )
+
+            os.replace(part, dst)
+            return dst
+        except (UntrustedDownloadError, AiPackCancelled, AiPackError, ValueError):
+            try:
+                if part.exists():
+                    part.unlink()
+            except OSError:
+                pass
+            raise
+        except urllib.error.HTTPError as exc:
+            try:
+                if part.exists():
+                    part.unlink()
+            except OSError:
+                pass
+            if exc.code not in (408, 429, 500, 502, 503, 504) or attempt >= max_attempts:
+                raise
+            last_exc = exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            try:
+                if part.exists():
+                    part.unlink()
+            except OSError:
+                pass
+            if attempt >= max_attempts:
+                raise
+            last_exc = exc
+
+        backoff = min(8.0, 2.0 * attempt)
+        logger.warning(
+            "Download attempt %d/%d failed for %s (%s); retrying in %.1fs...",
+            attempt,
+            max_attempts,
+            dst.name,
+            last_exc,
+            backoff,
+        )
+        deadline = time.monotonic() + backoff
+        while time.monotonic() < deadline:
+            if _is_cancelled(cancel_event):
+                raise AiPackCancelled("Download cancelled.")
+            time.sleep(0.1)
+    assert last_exc is not None
+    raise last_exc
 
 
 def _atomic_write_json(path: Path, data: dict) -> None:
@@ -889,7 +939,7 @@ BASE_MODEL_SPECS: tuple[ModelSpec, ...] = (
         label="Seed-VC DiT model",
         rel_path=("seedvc", "DiT_uvit_tat_xlsr_ema.pth"),
         url="https://huggingface.co/Plachta/Seed-VC/resolve/main/DiT_uvit_tat_xlsr_ema.pth",
-        approx_mb=1200,
+        approx_mb=145,
     ),
     ModelSpec(
         key="seedvc_cfg",
@@ -1058,7 +1108,13 @@ def _child_env() -> dict[str, str]:
     env.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
     env.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
     env.setdefault("DO_NOT_TRACK", "1")
-    env.setdefault("UV_HTTP_TIMEOUT", "180")
+    # Always trust the Windows native system TLS certificate store in uv
+    # (both uv >=0.10 UV_SYSTEM_CERTS and uv <0.10 UV_NATIVE_TLS) so Cloudflare R2,
+    # Google Trust Services, and antivirus/ISP certs never fail with UnknownIssuer.
+    env["UV_SYSTEM_CERTS"] = "true"
+    env["UV_NATIVE_TLS"] = "true"
+    env.setdefault("UV_HTTP_TIMEOUT", "300")
+    env.setdefault("UV_HTTP_RETRIES", "5")
     # Keep uv's download cache and any managed Python fully inside the AI data dir so
     # ClipMic never scatters multi-GB artifacts across the user profile.
     env["UV_CACHE_DIR"] = str(paths.ai_dir() / "cache")
@@ -1168,9 +1224,99 @@ def _run_streaming(
     output = "\n".join(tail)
     if rc != 0:
         detail = output.strip() or f"exit code {rc}"
-        raise AiPackError(f"{stage} failed (exit {rc}): {detail[-1200:]}")
+        logger.warning("AI pack %s failed (exit %d):\n%s", stage, rc, detail[-2000:])
+        summary = _summarize_cli_error(detail, rc)
+        raise AiPackError(f"{stage} failed: {summary}")
     _emit(progress_cb, stage, float(end_pct), f"{stage} complete.")
     return output
+
+
+def _summarize_cli_error(output: str, rc: int) -> str:
+    """Extract a short, readable error line from verbose CLI output."""
+    lines = [ln.strip() for ln in (output or "").splitlines() if ln.strip()]
+    important = [
+        ln
+        for ln in lines
+        if any(
+            ln.lower().startswith(prefix)
+            for prefix in ("error:", "cause:", "runtimeerror:", "oserror:", "sslerror:")
+        )
+    ]
+    if important:
+        chosen = " | ".join(important[:3])
+    elif lines:
+        chosen = lines[-1]
+    else:
+        chosen = f"exit code {rc}"
+    if len(chosen) > 320:
+        chosen = chosen[:317] + "..."
+    return chosen
+
+
+def _run_streaming_with_retry(
+    cmd: list[str],
+    *,
+    stage: str,
+    start_pct: float,
+    end_pct: float,
+    progress_cb: Optional[ProgressCb] = None,
+    cancel_event: Optional[threading.Event] = None,
+    timeout_s: Optional[float] = None,
+    cwd: Optional[Path] = None,
+    retries: int = 2,
+) -> str:
+    """Run a streaming command with automatic retry on transient network/TLS hiccups."""
+    attempts = max(1, int(retries) + 1)
+    for attempt in range(1, attempts + 1):
+        try:
+            return _run_streaming(
+                cmd,
+                stage=stage,
+                start_pct=start_pct,
+                end_pct=end_pct,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+                timeout_s=timeout_s,
+                cwd=cwd,
+            )
+        except AiPackCancelled:
+            raise
+        except AiPackError as exc:
+            msg_low = str(exc).lower()
+            transient = any(
+                tok in msg_low
+                for tok in (
+                    "failed to fetch",
+                    "timed out",
+                    "timeout",
+                    "connection",
+                    "connect",
+                    "reset",
+                    "incompleteread",
+                    "broken pipe",
+                    "502",
+                    "503",
+                    "504",
+                    "429",
+                    "temporary failure",
+                    "eof",
+                )
+            )
+            if not transient or attempt >= attempts:
+                raise
+            backoff = min(10.0, 3.0 * attempt)
+            _emit(
+                progress_cb,
+                stage,
+                start_pct,
+                f"Network hiccup during {stage.lower()}; retrying ({attempt + 1}/{attempts})...",
+            )
+            deadline = time.monotonic() + backoff
+            while time.monotonic() < deadline:
+                if _is_cancelled(cancel_event):
+                    raise AiPackCancelled(f"{stage} cancelled.")
+                time.sleep(0.1)
+    raise AiPackError(f"{stage} failed.")
 
 
 def _run_quiet(
@@ -1301,6 +1447,13 @@ def _ensure_uv_binary(
 _HF_PULL_SCRIPT = '''
 import json
 import sys
+import time
+
+try:
+    import truststore
+    truststore.inject_into_ssl()
+except Exception:
+    pass
 
 from huggingface_hub import snapshot_download
 
@@ -1312,8 +1465,19 @@ allow = payload.get("allow") or []
 if allow:
     kwargs["allow_patterns"] = allow
 
-path = snapshot_download(**kwargs)
-print("CLIPMIC_SNAPSHOT_OK " + str(path))
+last_exc = None
+for attempt in range(1, 4):
+    try:
+        path = snapshot_download(**kwargs)
+        print("CLIPMIC_SNAPSHOT_OK " + str(path))
+        sys.exit(0)
+    except Exception as exc:
+        last_exc = exc
+        if attempt >= 3:
+            raise
+        print(f"Download retry {attempt}/3 after error: {exc}", flush=True)
+        time.sleep(2.5 * attempt)
+raise last_exc
 '''
 
 
@@ -1339,34 +1503,38 @@ print("CLIPMIC_CUDA_INFO:" + json.dumps(info))
 '''
 
 
-def _install_torch(uv: Path, venv_py: Path, progress_cb, cancel_event) -> None:
-    _run_streaming(
+def _install_runtime_packages(uv: Path, venv_py: Path, progress_cb, cancel_event) -> None:
+    """Install CUDA PyTorch + all AI runtime deps in one unified uv solve.
+
+    Passing PyPI as ``--index-url`` and the PyTorch CUDA wheel repo as
+    ``--extra-index-url`` with ``--index-strategy first-index`` makes uv check
+    the CUDA wheel index FIRST for torch/torchaudio (preventing a later pip
+    install from overwriting CUDA torch with CPU-only torch from PyPI) while
+    resolving all remaining packages from PyPI.
+    """
+    _run_streaming_with_retry(
         [
             str(uv),
             "pip",
             "install",
             "--python",
             str(venv_py),
-            *(_TORCH_PACKAGES),
             "--index-url",
+            "https://pypi.org/simple",
+            "--extra-index-url",
             TORCH_INDEX_URL,
+            "--index-strategy",
+            "first-index",
+            *_TORCH_PACKAGES,
+            *_AI_PACKAGES,
         ],
-        stage="Installing CUDA PyTorch",
+        stage="Installing CUDA PyTorch & AI runtime",
         start_pct=12.0,
-        end_pct=34.0,
-        progress_cb=progress_cb,
-        cancel_event=cancel_event,
-    )
-
-
-def _install_packages(uv: Path, venv_py: Path, progress_cb, cancel_event) -> None:
-    _run_streaming(
-        [str(uv), "pip", "install", "--python", str(venv_py), *_AI_PACKAGES],
-        stage="Installing AI runtime packages",
-        start_pct=34.0,
         end_pct=55.0,
         progress_cb=progress_cb,
         cancel_event=cancel_event,
+        timeout_s=60 * 45,
+        retries=2,
     )
 
 
@@ -1395,7 +1563,7 @@ def _pull_hf_snapshot(
         encoding="utf-8",
     )
     try:
-        _run_streaming(
+        _run_streaming_with_retry(
             [str(venv_py), str(script), str(payload)],
             stage=f"Downloading {spec.label}",
             start_pct=start_pct,
@@ -1404,6 +1572,7 @@ def _pull_hf_snapshot(
             cancel_event=cancel_event,
             timeout_s=60 * 45,
             cwd=_ai_temp_dir(),
+            retries=2,
         )
     finally:
         for leftover in (payload, script):
@@ -1455,7 +1624,7 @@ def install_ai_pack(
             if venv_dir.is_dir() and any(venv_dir.iterdir()):
                 venv_cmd.append("--clear")
             venv_cmd.append(str(venv_dir))
-            _run_streaming(
+            _run_streaming_with_retry(
                 venv_cmd,
                 stage="Creating Python 3.11 environment",
                 start_pct=5.0,
@@ -1463,6 +1632,7 @@ def install_ai_pack(
                 progress_cb=progress_cb,
                 cancel_event=cancel_event,
                 timeout_s=60 * 20,
+                retries=2,
             )
             venv_py = get_venv_python()
             if not venv_py.is_file():
@@ -1472,12 +1642,8 @@ def install_ai_pack(
             _emit(progress_cb, "venv", 10.0, "Python 3.11 environment ready.")
 
         # ---------------- Stage 2: CUDA torch + runtime packages (10-55%) ----------------
-        _emit(progress_cb, "torch", 11.0, "Installing CUDA PyTorch (cu124)...")
-        _install_torch(uv, venv_py, progress_cb, cancel_event)
-        if _is_cancelled(cancel_event):
-            raise AiPackCancelled("AI pack installation cancelled.")
-        _emit(progress_cb, "packages", 34.0, "Installing AI runtime packages...")
-        _install_packages(uv, venv_py, progress_cb, cancel_event)
+        _emit(progress_cb, "torch", 11.0, "Installing CUDA PyTorch (cu124) & AI runtime...")
+        _install_runtime_packages(uv, venv_py, progress_cb, cancel_event)
         if _is_cancelled(cancel_event):
             raise AiPackCancelled("AI pack installation cancelled.")
 
@@ -1548,6 +1714,18 @@ def install_ai_pack(
                 stderr_tail = (res.stderr or "").strip()[-400:]
                 if stderr_tail:
                     logger.warning("CUDA import check output: %s", stderr_tail)
+                raise AiPackError(
+                    "PyTorch failed to import in the AI runtime environment after installation."
+                )
+            gpu_probe = detect_gpu()
+            if (gpu_probe.vendor == "nvidia" or gpu_probe.cuda_supported) and not cuda_info.get(
+                "cuda_available"
+            ):
+                raise AiPackError(
+                    "CUDA PyTorch verification failed on NVIDIA GPU "
+                    f"(torch={cuda_info.get('torch_version')}, cuda={cuda_info.get('cuda_version') or 'none'}). "
+                    "Please ensure your NVIDIA driver is up to date and retry."
+                )
         except (OSError, subprocess.SubprocessError) as exc:
             logger.warning("CUDA verification could not run: %s", exc)
         finally:
@@ -1567,7 +1745,13 @@ def install_ai_pack(
                 if digest:
                     digests[spec.key] = digest
 
-        _emit(progress_cb, "finalizing", 99.0, "Writing the AI pack manifest...")
+        _emit(progress_cb, "finalizing", 99.0, "Cleaning download cache and writing manifest...")
+        cache_dir = paths.ai_dir() / "cache"
+        if cache_dir.is_dir():
+            try:
+                _rmtree(cache_dir)
+            except OSError as exc:
+                logger.debug("Could not prune uv cache dir %s: %s", cache_dir, exc)
         manifest = {
             "version": AI_PACK_VERSION,
             "installed_at": _utc_now_iso(),

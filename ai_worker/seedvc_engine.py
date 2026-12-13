@@ -1296,10 +1296,7 @@ def _build_torch_models() -> SimpleNamespace:
             super().__init__()
             self.head = FCM(feat_dim=feat_dim)
             channels = self.head.out_channels
-            self.xvector = nn.Sequential(
-                nn.Sequential().__class__.__bases__[0]  # placeholder replaced below
-            )
-            # Build the xvector stack explicitly (OrderedDict keeps checkpoint names stable).
+            # Build the xvector stack explicitly so checkpoint names stay stable.
             xvector = nn.Sequential()
             xvector.add_module(
                 "tdnn",
@@ -1371,18 +1368,28 @@ def _unwrap_state_dict(obj: Any) -> Dict[str, Any]:
 
 
 def _strip_prefixes(state: Dict[str, Any]) -> Dict[str, Any]:
-    prefixes = ("module.", "model.", "generator.", "hift.", "campplus.")
+    """Strip PyTorch DDP ``module.`` prefix and expose wrapper-stripped aliases.
+
+    Preserves keys like ``model.0.weight`` (used directly by
+    :class:`InterpolateRegulator`) while still matching wrapped checkpoints.
+    """
+    wrapper_prefixes = ("model.", "generator.", "hift.", "campplus.")
     out: Dict[str, Any] = {}
     for key, value in state.items():
-        new_key = key
+        base = key
+        while base.startswith("module."):
+            base = base[len("module."):]
+        out[base] = value
+        alt = base
         changed = True
         while changed:
             changed = False
-            for prefix in prefixes:
-                if new_key.startswith(prefix):
-                    new_key = new_key[len(prefix):]
+            for prefix in wrapper_prefixes:
+                if alt.startswith(prefix):
+                    alt = alt[len(prefix):]
                     changed = True
-        out[new_key] = value
+        if alt and alt != base:
+            out.setdefault(alt, value)
     return out
 
 

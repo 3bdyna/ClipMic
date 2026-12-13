@@ -445,7 +445,11 @@ class TestAiConfigAndRuntime(unittest.TestCase):
             "https://objects.githubusercontent.com/github-production-release-asset/1/2.zip",
             "https://huggingface.co/ClipMic/voices/resolve/main/hero.pth",
             "https://cdn-lfs.hf.co/repos/ab/cd/blob",
-            "https://download.pytorch.org/whl/cu124/torch-2.4.0%2Bcu124-cp311-win_amd64.whl",
+            "https://us.aws.cdn.hf.co/repos/ab/cd/blob",
+            "https://eu.aws.cdn.hf.co/repos/ab/cd/blob",
+            "https://transfer.xethub.hf.co/repos/ab/cd/blob",
+            "https://download.pytorch.org/whl/cu124/torch-2.6.0%2Bcu124-cp311-cp311-win_amd64.whl",
+            "https://download-r2.pytorch.org/whl/cu124/torch-2.6.0%2Bcu124-cp311-cp311-win_amd64.whl",
             "https://files.pythonhosted.org/packages/x/y/z.whl",
         )
         for url in trusted:
@@ -455,6 +459,9 @@ class TestAiConfigAndRuntime(unittest.TestCase):
             "http://github.com/x.zip",
             "ftp://huggingface.co/x",
             "https://evil.example.com/x.zip",
+            "https://evil-hf.co/x.zip",
+            "https://hf.co/x.zip",
+            "https://us.aws.cdn.hf.co.evil.example.com/x.zip",
             "https://github.com@evil.example.com/x.zip",  # userinfo spoofing
             "https://user:pass@github.com/x.zip",
             "https://github.com.evil.example.com/x.zip",
@@ -472,6 +479,9 @@ class TestAiConfigAndRuntime(unittest.TestCase):
                 ai_runtime._validate_download_url(url)
 
         self.assertTrue(issubclass(ai_runtime.UntrustedDownloadError, ValueError))
+        child_env = ai_runtime._child_env()
+        self.assertEqual(child_env.get("UV_SYSTEM_CERTS"), "true")
+        self.assertEqual(child_env.get("UV_NATIVE_TLS"), "true")
 
     def test_import_rvc_voice_zip_slip_rejected_and_valid_zip_imported(self) -> None:
         with tempfile.TemporaryDirectory() as td:

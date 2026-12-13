@@ -212,7 +212,10 @@ class RvcRealtimeEngine:
 
         with self._lock:
             self.unload()
-            checkpoint = torch.load(str(path), map_location="cpu")
+            try:
+                checkpoint = torch.load(str(path), map_location="cpu", weights_only=False)
+            except TypeError:
+                checkpoint = torch.load(str(path), map_location="cpu")
             if not isinstance(checkpoint, dict):
                 raise RuntimeError(f"Unsupported RVC checkpoint format: {path}")
             weight = (

@@ -761,14 +761,14 @@ def load_matching_state_dict(model: Any, state_dict: Any) -> Tuple[int, int]:
 # RMVPE pitch extractor (compact DeepUNet + BiGRU + 360-bin decoder)
 # ----------------------------------------------------------------------
 class _ConvBlockRes(nn.Module):
-    def __init__(self, in_channels: int, out_channels: int) -> None:
+    def __init__(self, in_channels: int, out_channels: int, momentum: float = 0.01) -> None:
         super().__init__()
         self.conv = nn.Sequential(
             nn.Conv2d(in_channels, out_channels, 3, padding=1, bias=False),
-            nn.BatchNorm2d(out_channels),
+            nn.BatchNorm2d(out_channels, momentum=momentum),
             nn.ReLU(inplace=True),
             nn.Conv2d(out_channels, out_channels, 3, padding=1, bias=False),
-            nn.BatchNorm2d(out_channels),
+            nn.BatchNorm2d(out_channels, momentum=momentum),
             nn.ReLU(inplace=True),
         )
         self.shortcut = (
@@ -781,58 +781,134 @@ class _ConvBlockRes(nn.Module):
 
 
 class _ResEncoderBlock(nn.Module):
-    def __init__(self, in_channels: int, out_channels: int, n_blocks: int = 4) -> None:
+    def __init__(self, in_channels: int, out_channels: int, kernel_size: Any,
+                 n_blocks: int = 4, momentum: float = 0.01) -> None:
         super().__init__()
-        blocks = [_ConvBlockRes(in_channels, out_channels)]
-        blocks += [_ConvBlockRes(out_channels, out_channels) for _ in range(n_blocks - 1)]
-        self.conv = nn.Sequential(*blocks)
-        self.pool = nn.AvgPool2d(kernel_size=(2, 2))
+        self.n_blocks = int(n_blocks)
+        self.kernel_size = kernel_size
+        self.conv = nn.ModuleList()
+        self.conv.append(_ConvBlockRes(in_channels, out_channels, momentum))
+        for _ in range(self.n_blocks - 1):
+            self.conv.append(_ConvBlockRes(out_channels, out_channels, momentum))
+        self.pool = nn.AvgPool2d(kernel_size=kernel_size) if kernel_size is not None else None
 
-    def forward(self, x: Any) -> Tuple[Any, Any]:
-        x = self.conv(x)
-        return x, self.pool(x)
+    def forward(self, x: Any) -> Any:
+        for block in self.conv:
+            x = block(x)
+        if self.pool is not None:
+            return x, self.pool(x)
+        return x
+
+
+class _Encoder(nn.Module):
+    def __init__(self, in_channels: int, in_size: int, n_encoders: int,
+                 kernel_size: Any, n_blocks: int, out_channels: int = 16,
+                 momentum: float = 0.01) -> None:
+        super().__init__()
+        self.bn = nn.BatchNorm2d(in_channels, momentum=momentum)
+        self.layers = nn.ModuleList()
+        self.latent_channels = []
+        for _ in range(n_encoders):
+            self.layers.append(
+                _ResEncoderBlock(in_channels, out_channels, kernel_size, n_blocks, momentum)
+            )
+            self.latent_channels.append([out_channels, in_size])
+            in_channels = out_channels
+            out_channels *= 2
+            in_size //= 2
+        self.out_size = in_size
+        self.out_channel = out_channels
+
+    def forward(self, x: Any) -> Tuple[Any, List[Any]]:
+        skips = []
+        x = self.bn(x)
+        for layer in self.layers:
+            t, x = layer(x)
+            skips.append(t)
+        return x, skips
+
+
+class _Intermediate(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int, n_inters: int,
+                 n_blocks: int, momentum: float = 0.01) -> None:
+        super().__init__()
+        self.layers = nn.ModuleList()
+        self.layers.append(_ResEncoderBlock(in_channels, out_channels, None, n_blocks, momentum))
+        for _ in range(n_inters - 1):
+            self.layers.append(_ResEncoderBlock(out_channels, out_channels, None, n_blocks, momentum))
+
+    def forward(self, x: Any) -> Any:
+        for layer in self.layers:
+            x = layer(x)
+        return x
+
+
+class _ResDecoderBlock(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int, stride: Any,
+                 n_blocks: int = 4, momentum: float = 0.01) -> None:
+        super().__init__()
+        out_padding = (0, 1) if stride == (1, 2) else (1, 1)
+        self.conv1 = nn.Sequential(
+            nn.ConvTranspose2d(
+                in_channels=in_channels,
+                out_channels=out_channels,
+                kernel_size=(3, 3),
+                stride=stride,
+                padding=(1, 1),
+                output_padding=out_padding,
+                bias=False,
+            ),
+            nn.BatchNorm2d(out_channels, momentum=momentum),
+            nn.ReLU(),
+        )
+        self.conv2 = nn.ModuleList()
+        self.conv2.append(_ConvBlockRes(out_channels * 2, out_channels, momentum))
+        for _ in range(n_blocks - 1):
+            self.conv2.append(_ConvBlockRes(out_channels, out_channels, momentum))
+
+    def forward(self, x: Any, concat_tensor: Any) -> Any:
+        x = self.conv1(x)
+        if x.shape[-2:] != concat_tensor.shape[-2:]:
+            x = F.interpolate(x, size=concat_tensor.shape[-2:], mode="nearest")
+        x = torch.cat((x, concat_tensor), dim=1)
+        for block in self.conv2:
+            x = block(x)
+        return x
+
+
+class _Decoder(nn.Module):
+    def __init__(self, in_channels: int, n_decoders: int, stride: Any,
+                 n_blocks: int, momentum: float = 0.01) -> None:
+        super().__init__()
+        self.layers = nn.ModuleList()
+        for _ in range(n_decoders):
+            out_channels = in_channels // 2
+            self.layers.append(_ResDecoderBlock(in_channels, out_channels, stride, n_blocks, momentum))
+            in_channels = out_channels
+
+    def forward(self, x: Any, skips: List[Any]) -> Any:
+        for i, layer in enumerate(self.layers):
+            x = layer(x, skips[-1 - i])
+        return x
 
 
 class _DeepUnet(nn.Module):
-    """5-level U-Net operating on ``[b, 1, 128, T]`` log-mel patches."""
+    """Exact RMVPE 5-level U-Net matching ``rmvpe.pt`` (741/741 tensors)."""
 
-    def __init__(self, in_channels: int = 1, base_channels: int = 16,
-                 levels: int = 5, inter_layers: int = 4) -> None:
+    def __init__(self, kernel_size: Any = (2, 2), n_blocks: int = 4,
+                 en_de_layers: int = 5, inter_layers: int = 4,
+                 in_channels: int = 1, en_out_channels: int = 16) -> None:
         super().__init__()
-        channels = [base_channels * (2 ** i) for i in range(levels)]
-        self.conv_block_1 = _ConvBlockRes(in_channels, channels[0])
-        self.en_layers = nn.ModuleList()
-        self.de_layers = nn.ModuleList()
-        prev = channels[0]
-        for i, ch in enumerate(channels):
-            self.en_layers.append(_ResEncoderBlock(prev, ch))
-            prev = ch
-        self.inter_layer = nn.Sequential(
-            *[_ConvBlockRes(prev, prev) for _ in range(max(1, inter_layers))]
+        self.encoder = _Encoder(in_channels, 128, en_de_layers, kernel_size, n_blocks, en_out_channels)
+        self.intermediate = _Intermediate(
+            self.encoder.out_channel // 2, self.encoder.out_channel, inter_layers, n_blocks
         )
-        for i in range(levels - 1, -1, -1):
-            skip_ch = channels[i]
-            self.de_layers.append(
-                nn.Sequential(
-                    nn.ConvTranspose2d(prev, skip_ch, (2, 2), stride=(2, 2)),
-                    _ConvBlockRes(skip_ch * 2, skip_ch),
-                )
-            )
-            prev = skip_ch
+        self.decoder = _Decoder(self.encoder.out_channel, en_de_layers, kernel_size, n_blocks)
 
     def forward(self, x: Any) -> Any:
-        x = self.conv_block_1(x)
-        skips = []
-        for enc in self.en_layers:
-            out, x = enc(x)
-            skips.append(out)
-        x = self.inter_layer(x)
-        for i, dec in enumerate(self.de_layers):
-            skip = skips[-1 - i]
-            if x.shape[-2:] != skip.shape[-2:]:
-                x = F.interpolate(x, size=skip.shape[-2:], mode="nearest")
-            x = dec(torch.cat([x, skip], dim=1))
-        return x
+        x, skips = self.encoder(x)
+        x = self.intermediate(x)
+        return self.decoder(x, skips)
 
 
 class _BiGRU(nn.Module):
@@ -846,12 +922,12 @@ class _BiGRU(nn.Module):
 
 
 class _RmvpeModel(nn.Module):
-    """Salience model: mel -> ``[b, T, 360]`` pitch-bin logits."""
+    """Exact RMVPE E2E salience model: ``[b, 1, T, 128]`` mel -> ``[b, T, 360]``."""
 
     def __init__(self, n_mels: int = 128, n_classes: int = 360,
                  n_gru: int = 1, inter_layers: int = 4) -> None:
         super().__init__()
-        self.unet = _DeepUnet(1, 16, 5, inter_layers)
+        self.unet = _DeepUnet((2, 2), 4, 5, inter_layers, 1, 16)
         self.cnn = nn.Conv2d(16, 3, (3, 3), padding=(1, 1))
         self.fc = nn.Sequential(
             _BiGRU(3 * n_mels, 256, n_gru),
@@ -862,28 +938,30 @@ class _RmvpeModel(nn.Module):
 
     def forward(self, mel: Any) -> Any:
         x = self.cnn(self.unet(mel))
-        x = x.permute(0, 3, 1, 2).flatten(2)
+        x = x.transpose(1, 2).flatten(-2)
         return self.fc(x)
 
 
-def _hz_to_mel(freq: Any) -> Any:
+def _htk_hz_to_mel(freq: Any) -> Any:
     return 2595.0 * np.log10(1.0 + np.asarray(freq, dtype=np.float64) / 700.0)
 
 
-def _mel_to_hz(mel: Any) -> Any:
+def _htk_mel_to_hz(mel: Any) -> Any:
     return 700.0 * (10.0 ** (np.asarray(mel, dtype=np.float64) / 2595.0) - 1.0)
 
 
 def _mel_filterbank(sr: int = 16000, n_fft: int = 1024, n_mels: int = 128,
                     fmin: float = 30.0, fmax: float = 8000.0) -> np.ndarray:
+    """HTK mel filterbank with Slaney normalization matching librosa/RMVPE."""
     freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
-    hz = _mel_to_hz(np.linspace(_hz_to_mel(fmin), _hz_to_mel(fmax), n_mels + 2))
+    hz = _htk_mel_to_hz(np.linspace(_htk_hz_to_mel(fmin), _htk_hz_to_mel(fmax), n_mels + 2))
     bank = np.zeros((n_mels, freqs.size), dtype=np.float32)
     for i in range(n_mels):
         lo, ctr, hi = hz[i], hz[i + 1], hz[i + 2]
         up = (freqs - lo) / max(ctr - lo, 1e-9)
         down = (hi - freqs) / max(hi - ctr, 1e-9)
-        bank[i] = np.maximum(0.0, np.minimum(up, down))
+        enorm = 2.0 / max(hi - lo, 1e-9)
+        bank[i] = np.maximum(0.0, np.minimum(up, down)) * enorm
     return bank
 
 
@@ -921,7 +999,10 @@ class RMVPEPitchExtractor:
         self.loaded_keys = 0
         self.skipped_keys = 0
         if self.model_path.is_file():
-            state = torch_.load(str(self.model_path), map_location="cpu")
+            try:
+                state = torch_.load(str(self.model_path), map_location="cpu", weights_only=False)
+            except TypeError:
+                state = torch_.load(str(self.model_path), map_location="cpu")
             if isinstance(state, dict):
                 for key in ("model", "state_dict", "weight", "net_g"):
                     if isinstance(state.get(key), dict):
@@ -936,14 +1017,15 @@ class RMVPEPitchExtractor:
 
     def _mel(self, audio16: np.ndarray) -> Any:
         torch_ = self._torch
-        wav = torch_.from_numpy(np.ascontiguousarray(audio16, dtype=np.float32))
+        wav = torch_.from_numpy(np.ascontiguousarray(audio16, dtype=np.float32)).to(self.device)
         window = torch_.hann_window(1024, device=wav.device)
         spec = torch_.stft(wav, n_fft=1024, hop_length=self.hop_length, win_length=1024,
                            window=window, center=True, pad_mode="reflect",
-                           return_complex=False)
-        power = spec.pow(2).sum(dim=-1)
-        mel = torch_.matmul(self._mel_basis, power).clamp_min(1e-5).log()
-        return mel.unsqueeze(0).unsqueeze(0)
+                           return_complex=True)
+        mag = spec.abs()
+        mel = torch_.matmul(self._mel_basis, mag).clamp_min(1e-5).log()
+        # Official RMVPE expects [B, 1, T, n_mels]
+        return mel.transpose(-1, -2).unsqueeze(0).unsqueeze(0)
 
     def infer(self, audio16: np.ndarray) -> np.ndarray:
         """Return f0 in Hz, one value per 10 ms frame."""
@@ -951,11 +1033,11 @@ class RMVPEPitchExtractor:
         if wav.size < 1024:
             wav = np.pad(wav, (0, 1024 - wav.size))
         with self._torch.inference_mode():
-            mel = self._mel(wav)
-            frames = int(mel.shape[-1])
+            mel = self._mel(wav)  # [1, 1, T, 128]
+            frames = int(mel.shape[2])
             pad = (-frames) % 32
             if pad:
-                mel = F.pad(mel, (0, pad))
+                mel = F.pad(mel, (0, 0, 0, pad), mode="reflect" if frames > pad else "constant")
             if self._half:
                 mel = mel.half()
             logits = self.model(mel)

@@ -495,26 +495,43 @@ class RvcRealtimeEngine:
             else:
                 out = np.pad(resamp, (target_len - resamp.size, 0))
 
-            # Time-aligned subtle RMS envelope matching (rms_mix_rate=0.25) plus
-            # soft silence gating so pauses stay clean without vocoder hum.
-            chunk_16k = max(1, wav16.size)
+            # Time-aligned per-20ms-frame smooth RMS envelope matching (rms_mix_rate=0.25)
+            # + soft silence gating across the entire target_len (including SOLA overlap)
+            # so word starts/endings are never clipped and pauses stay dead silent.
+            target_16k = max(1, int(round(target_len * MODEL_SR / float(STREAM_SR))))
             right_16k = int(round(self._right_lookahead_s * MODEL_SR))
-            if right_16k > 0 and self._buf16.size >= chunk_16k + right_16k:
+            if right_16k > 0 and self._buf16.size >= target_16k + right_16k:
                 end16 = self._buf16.size - right_16k
-                ref_in = self._buf16[end16 - chunk_16k : end16]
+                ref_in16 = self._buf16[end16 - target_16k : end16]
+            elif self._buf16.size >= target_16k:
+                ref_in16 = self._buf16[-target_16k:]
             else:
-                ref_in = wav16
-            in_rms = float(np.sqrt(np.mean(np.square(ref_in, dtype=np.float64))))
-            out_tail = out[-chunk.size:]
-            out_rms = float(np.sqrt(np.mean(np.square(out_tail, dtype=np.float64))))
-            silence_gate = float(np.clip((in_rms - 0.0012) / 0.0030, 0.0, 1.0))
-            if out_rms > 1e-4:
-                ref_rms = max(in_rms * 2.2, 1e-4)
-                ratio = float(np.clip(ref_rms / out_rms, 0.15, 1.5))
-                gain = float(np.power(ratio, 0.25)) * silence_gate
-                out = out * gain
-            else:
-                out = out * silence_gate
+                ref_in16 = wav16
+            if out.size > 0 and ref_in16.size > 0:
+                ref48 = resample_audio(ref_in16, MODEL_SR, STREAM_SR)
+                if ref48.size < out.size:
+                    ref48 = np.pad(ref48, (out.size - ref48.size, 0))
+                else:
+                    ref48 = ref48[-out.size:]
+                frame_n = 960  # 20 ms @ 48 kHz
+                n_frames = max(1, (out.size + frame_n - 1) // frame_n)
+                pad_n = n_frames * frame_n - out.size
+                r_pad = np.pad(ref48, (0, pad_n)) if pad_n else ref48
+                o_pad = np.pad(out, (0, pad_n)) if pad_n else out
+                in_rms = np.sqrt(np.mean(r_pad.reshape(n_frames, frame_n).astype(np.float64) ** 2, axis=1))
+                out_rms = np.sqrt(np.mean(o_pad.reshape(n_frames, frame_n).astype(np.float64) ** 2, axis=1))
+                silence_gate = np.clip((in_rms - 0.0012) / 0.0030, 0.0, 1.0)
+                ratio = np.where(
+                    out_rms > 1e-4,
+                    np.clip((in_rms * 2.2 + 1e-4) / (out_rms + 1e-4), 0.15, 1.5),
+                    1.0,
+                )
+                gains = (np.power(ratio, 0.25) * silence_gate).astype(np.float32)
+                centers = (np.arange(n_frames, dtype=np.float64) + 0.5) * frame_n
+                sample_gains = np.interp(
+                    np.arange(out.size, dtype=np.float64), centers, gains.astype(np.float64)
+                ).astype(np.float32)
+                out = out * sample_gains
 
             out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
             return np.ascontiguousarray(soft_limit(out, 0.98), dtype=np.float32)

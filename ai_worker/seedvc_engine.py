@@ -2217,14 +2217,21 @@ class SeedVcRealtimeEngine:
             starts = [0]
         else:
             hop = max(1, window - overlap)
-            starts = list(range(0, max(total - window, 0) + 1, hop))
-            if not starts or starts[-1] + window < total:
-                starts.append(max(0, total - window))
-            starts = sorted(set(starts))
+            starts = []
+            pos = 0
+            while pos < total:
+                starts.append(pos)
+                if pos + window >= total:
+                    break
+                pos += hop
 
         result = np.zeros(0, dtype=np.float32)
+        prev_end = 0
         for start in starts:
-            segment = src[start: start + window]
+            end = min(total, start + window)
+            segment = src[start:end]
+            if segment.size == 0:
+                break
             converted = self._convert_window_torch(
                 segment, steps, float(self.cfg_rate)
             )
@@ -2232,14 +2239,20 @@ class SeedVcRealtimeEngine:
 
             if result.size == 0:
                 result = converted
+                prev_end = end
                 continue
 
-            fade = int(min(overlap, result.size, converted.size))
+            actual_overlap = max(0, prev_end - start)
+            fade = int(min(overlap, actual_overlap, result.size, converted.size))
+            skip_head = max(0, actual_overlap - fade)
             if fade > 0:
-                blended = _crossfade_arrays(result[-fade:], converted[:fade])
-                result = np.concatenate((result[:-fade], blended, converted[fade:]))
+                blended = _crossfade_arrays(
+                    result[-fade:], converted[skip_head : skip_head + fade]
+                )
+                result = np.concatenate((result[:-fade], blended, converted[skip_head + fade :]))
             else:
-                result = np.concatenate((result, converted))
+                result = np.concatenate((result, converted[skip_head:]))
+            prev_end = end
 
         result = _fit_length(result, total)
         result = soft_limit(np.nan_to_num(result, nan=0.0, posinf=0.0, neginf=0.0))

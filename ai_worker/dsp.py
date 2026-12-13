@@ -340,10 +340,11 @@ class SolaCrossfader:
             return self.process(ext[-n:] if ext.size >= n else np.pad(ext, (0, n - ext.size)))
 
         search = min(self._search, ext.size - n - fade)
+        mid = search // 2
         if self._sola_buf.size != fade:
-            # First block after reset/silence: start cleanly right after search margin,
-            # fade in briefly (4 ms) to prevent onset pop, and save real overlap tail.
-            start = search
+            # First block after reset/silence: start dead-center in the search
+            # margin so subsequent blocks can phase-align freely left OR right.
+            start = mid
             out = ext[start: start + n].copy()
             in_n = min(max(1, int(self.sample_rate * 0.004)), n)
             out[:in_n] *= self._make_ramp(in_n)
@@ -353,10 +354,11 @@ class SolaCrossfader:
             self._last_correlation = 1.0
             return np.ascontiguousarray(out, dtype=np.float32)
 
-        offset = 0
+        pref = int(max(0, min(search, self._last_offset if search > 0 else 0)))
+        offset = pref
         corr = 0.0
         if search > 0:
-            offset, corr = self._best_offset(self._sola_buf, ext, fade, search)
+            offset, corr = self._best_offset(self._sola_buf, ext, fade, search, preferred=pref)
         self._last_offset = int(offset)
         self._last_correlation = float(corr)
 
@@ -424,17 +426,24 @@ class SolaCrossfader:
         return out
 
     def _best_offset(
-        self, tail: np.ndarray, block: np.ndarray, fade: int, search: int
+        self,
+        tail: np.ndarray,
+        block: np.ndarray,
+        fade: int,
+        search: int,
+        preferred: Optional[int] = None,
     ) -> Tuple[int, float]:
         """Fast vectorized normalised cross-correlation of ``tail`` vs ``block[d:d+fade]``."""
+        pref = int(search // 2) if preferred is None else int(max(0, min(search, preferred)))
         t = np.asarray(tail, dtype=np.float64)
         t = t - float(np.mean(t))
         t_norm = float(np.sqrt(np.dot(t, t)))
-        if t_norm < 1e-9:
-            return 0, 0.0
+        if t_norm < 1e-6:
+            return pref, 0.0
         win = min(int(search) + 1, max(1, block.size - fade + 1))
         if win <= 1:
             return 0, 0.0
+        pref = min(pref, win - 1)
         seg_all = np.asarray(block[:fade + win - 1], dtype=np.float64)
         # Vectorised sliding dot product and window energy (100x faster than Python loop).
         num = np.correlate(seg_all, t, mode="valid")
@@ -444,11 +453,15 @@ class SolaCrossfader:
         w_sq = csq[fade:] - csq[:-fade]
         var = np.maximum(w_sq - (w_sum * w_sum) / float(fade), 0.0)
         denom = t_norm * np.sqrt(var)
-        scores = np.where(denom > 1e-9, num / np.maximum(denom, 1e-9), -1.0)
-        best_d = int(np.argmax(scores))
-        best_score = float(scores[best_d])
-        if best_score < 0.0:
-            return 0, 0.0
+        raw_scores = np.where(denom > 1e-6, num / np.maximum(denom, 1e-6), -1.0)
+        # Mild proximity preference prevents periodic vowels or noisy consonants
+        # from jumping 8-10 ms and causing audible micro-stutters.
+        dists = (np.arange(win, dtype=np.float64) - float(pref)) / float(max(search, 1))
+        penalized = raw_scores - 0.08 * (dists * dists)
+        best_d = int(np.argmax(penalized))
+        best_score = float(raw_scores[best_d])
+        if best_score < 0.15:
+            return pref, max(0.0, float(raw_scores[pref]))
         return best_d, float(np.clip(best_score, 0.0, 1.0))
 
     def reset(self) -> None:

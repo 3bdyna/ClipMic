@@ -265,6 +265,49 @@ class _CommunityVoiceDownloadWorker(QThread):
         self.done.emit(self._catalog_id, entry, "")
 
 
+class _ClipDecodeWorker(QThread):
+    """Decodes any audio/video file to a temp 48 kHz mono WAV (up to 60 s) for offline AI voice test."""
+
+    done = Signal(str, str, str)  # decoded_wav_path, display_name, error
+
+    def __init__(self, src_path: Path, out_wav: Path, display_name: str, parent=None) -> None:
+        super().__init__(parent)
+        self._src = Path(src_path)
+        self._out = Path(out_wav)
+        self._name = str(display_name or self._src.stem)
+
+    def run(self) -> None:  # pragma: no cover - ffmpeg decode
+        try:
+            import subprocess
+            import effects
+
+            if not self._src.is_file():
+                raise FileNotFoundError(f"File not found: {self._src}")
+            exe = effects.find_ffmpeg()
+            self._out.parent.mkdir(parents=True, exist_ok=True)
+            cmd = [
+                exe, "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(self._src),
+                "-vn", "-sn", "-dn", "-map", "0:a:0",
+                "-acodec", "pcm_s16le", "-ar", "48000", "-ac", "1",
+                "-t", "60",
+                str(self._out),
+            ]
+            no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            res = subprocess.run(cmd, capture_output=True, text=True, creationflags=no_win, timeout=60)
+            if res.returncode != 0 or not self._out.is_file() or self._out.stat().st_size <= 44:
+                err = (res.stderr or "").strip().splitlines()
+                raise RuntimeError(err[-1] if err else f"FFmpeg exit {res.returncode}")
+            self.done.emit(str(self._out), self._name, "")
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("Test clip decode failed for %s: %s", self._src, exc)
+            try:
+                self._out.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.done.emit("", self._name, str(exc))
+
+
 class _LiveStartWorker(QThread):
     """Loads the selected engine and starts live streaming without freezing the UI."""
 
@@ -386,6 +429,7 @@ class VoiceChangerWidget(QWidget):
     _engine_ready = Signal(dict)
     _error_ready = Signal(str)
     _convert_done = Signal(bool, str, str)
+    _test_preview_done = Signal(int)
 
     _PITCH_CHIPS: tuple[int, ...] = (-10, -4, 0, 6, 10)
 
@@ -433,6 +477,14 @@ class VoiceChangerWidget(QWidget):
         self._clone_refs: list[dict] = []
         self._active_voice_label = ""
         self._converting_clip_name = ""
+        self._clip_decode_worker: Optional[_ClipDecodeWorker] = None
+        self._test_source_wav: Optional[Path] = None
+        self._test_source_is_temp = False
+        self._test_result_wav: Optional[Path] = None
+        self._test_clip_name = ""
+        self._test_voice_label = ""
+        self._test_preview_kind = ""  # "", "ai", or "orig"
+        self._test_preview_gen = 0
 
         self.setObjectName("VoiceChangerPage")
         self.setLayoutDirection(
@@ -450,6 +502,7 @@ class VoiceChangerWidget(QWidget):
         self._engine_ready.connect(self._on_engine_signal)
         self._error_ready.connect(self._on_error_signal)
         self._convert_done.connect(self._on_convert_done)
+        self._test_preview_done.connect(self._on_test_preview_done)
 
         self._build_ui()
         self._pack_installed = self._detect_pack_installed()
@@ -1000,9 +1053,66 @@ class VoiceChangerWidget(QWidget):
         self._clipclone_btn.clicked.connect(self._clone_selected_clip)
         clip_row.addWidget(self._clip_combo, 1)
         clip_row.addWidget(self._clipclone_btn)
+
+        file_row = QHBoxLayout()
+        file_row.setSpacing(6)
+        self._clipfile_drop = _VoiceDropZone("", _AUDIO_EXTS)
+        self._clipfile_drop.setMinimumHeight(40)
+        self._clipfile_drop.setMaximumHeight(46)
+        self._clipfile_drop.files_dropped.connect(self._on_test_files_dropped)
+        self._clipfile_btn = QPushButton()
+        self._clipfile_btn.setIcon(_icon("upload", _TEXT, 13))
+        self._clipfile_btn.setIconSize(QSize(13, 13))
+        self._clipfile_btn.clicked.connect(self._browse_test_clip_file)
+        file_row.addWidget(self._clipfile_drop, 1)
+        file_row.addWidget(self._clipfile_btn)
+
+        self._test_result_bar = QFrame()
+        self._test_result_bar.setObjectName("TestResultBar")
+        self._test_result_bar.setStyleSheet(
+            "QFrame#TestResultBar { background-color: #121a15; border: 1px solid #2a4735;"
+            " border-radius: 6px; }"
+        )
+        self._test_result_bar.setVisible(False)
+        res_lay = QVBoxLayout(self._test_result_bar)
+        res_lay.setContentsMargins(10, 8, 10, 8)
+        res_lay.setSpacing(6)
+        self._test_result_lbl = QLabel()
+        self._test_result_lbl.setWordWrap(True)
+        self._test_result_lbl.setStyleSheet(
+            f"color: {_GREEN}; font-size: 12px; font-weight: 600; background: transparent;"
+        )
+        res_btns = QHBoxLayout()
+        res_btns.setSpacing(6)
+        self._test_play_ai_btn = QPushButton()
+        self._test_play_ai_btn.setObjectName("Accent")
+        self._test_play_ai_btn.setIcon(_icon("play", _GREEN, 12))
+        self._test_play_ai_btn.setIconSize(QSize(12, 12))
+        self._test_play_ai_btn.clicked.connect(lambda: self._toggle_test_preview("ai"))
+        self._test_play_orig_btn = QPushButton()
+        self._test_play_orig_btn.setIcon(_icon("play", _TEXT, 12))
+        self._test_play_orig_btn.setIconSize(QSize(12, 12))
+        self._test_play_orig_btn.clicked.connect(lambda: self._toggle_test_preview("orig"))
+        self._test_reconvert_btn = QPushButton()
+        self._test_reconvert_btn.setIcon(_icon("refresh", _TEXT, 12))
+        self._test_reconvert_btn.setIconSize(QSize(12, 12))
+        self._test_reconvert_btn.clicked.connect(self._reconvert_last_clip)
+        self._test_save_btn = QPushButton()
+        self._test_save_btn.setObjectName("Primary")
+        self._test_save_btn.clicked.connect(self._save_test_result_to_soundboard)
+        res_btns.addWidget(self._test_play_ai_btn)
+        res_btns.addWidget(self._test_play_orig_btn)
+        res_btns.addWidget(self._test_reconvert_btn)
+        res_btns.addStretch(1)
+        res_btns.addWidget(self._test_save_btn)
+        res_lay.addWidget(self._test_result_lbl)
+        res_lay.addLayout(res_btns)
+
         lay.addWidget(self._clipclone_title)
         lay.addWidget(self._clipclone_desc)
         lay.addLayout(clip_row)
+        lay.addLayout(file_row)
+        lay.addWidget(self._test_result_bar)
 
         self._advanced_btn = QPushButton()
         self._advanced_btn.setObjectName("SectionToggle")
@@ -2033,28 +2143,124 @@ class VoiceChangerWidget(QWidget):
         if clip is None:
             self.status_toast.emit(t("ai.clipclone_need_clips"))
             return
-        if not (self._pack_installed or self._detect_pack_installed()):
-            QMessageBox.information(
-                self, t("ai.err_pack_missing_title"), t("ai.err_pack_missing_body")
-            )
-            return
-        selected = self._selected_voice()
-        if selected is None:
-            QMessageBox.information(self, t("ai.err_no_voice_title"), t("ai.err_no_voice_body"))
-            return
         src = self._clip_path(clip)
         if src is None:
             self.status_toast.emit(t("ai.err_clip_missing"))
             return
-        mode, voice_path, index_path, _label = selected
+        self._start_clip_conversion(src, str(clip.name), is_temp_source=False)
+
+    def _browse_test_clip_file(self) -> None:
+        selected, _flt = QFileDialog.getOpenFileName(
+            self, t("ai.clipclone_pick_title"), str(Path.home()), t("ai.filter_audio")
+        )
+        if selected:
+            self._on_test_files_dropped([selected])
+
+    def _on_test_files_dropped(self, files: list[str]) -> None:
+        if not files:
+            return
+        src = Path(str(files[0]))
+        if not src.is_file():
+            return
+        if self._clip_decode_worker is not None and self._clip_decode_worker.isRunning():
+            self.status_toast.emit(t("ai.import_busy"))
+            return
+        if not self._check_ready_for_conversion():
+            return
+        self._set_convert_busy(True)
+        self._set_status("ai.clipclone_decoding", name=src.name)
+        tmp_wav = paths.temp_dir() / f"ai_test_src_{uuid.uuid4().hex[:8]}.wav"
+        worker = _ClipDecodeWorker(src, tmp_wav, src.stem, self)
+        worker.done.connect(self._on_test_file_decoded)
+        worker.finished.connect(worker.deleteLater)
+        self._clip_decode_worker = worker
+        worker.start()
+
+    def _on_test_file_decoded(self, wav_str: str, display_name: str, error: str) -> None:
+        self._clip_decode_worker = None
+        if self._shutting_down:
+            return
+        if error or not wav_str or not Path(wav_str).is_file():
+            self._set_convert_busy(False)
+            QMessageBox.warning(
+                self, t("ai.err_clone_title"), t("ai.clipclone_failed", err=error or "decode error")
+            )
+            return
+        self._start_clip_conversion(Path(wav_str), display_name, is_temp_source=True)
+
+    def _reconvert_last_clip(self) -> None:
+        if self._test_source_wav is None or not self._test_source_wav.is_file():
+            self.status_toast.emit(t("ai.err_clip_missing"))
+            return
+        self._start_clip_conversion(
+            self._test_source_wav,
+            self._test_clip_name or self._test_source_wav.stem,
+            is_temp_source=self._test_source_is_temp,
+            keep_existing_source=True,
+        )
+
+    def _check_ready_for_conversion(self) -> bool:
+        if not (self._pack_installed or self._detect_pack_installed()):
+            QMessageBox.information(
+                self, t("ai.err_pack_missing_title"), t("ai.err_pack_missing_body")
+            )
+            return False
+        if self._selected_voice() is None:
+            QMessageBox.information(self, t("ai.err_no_voice_title"), t("ai.err_no_voice_body"))
+            return False
+        return True
+
+    def _set_convert_busy(self, busy: bool) -> None:
+        has_clips = bool(self._current_clips())
+        self._clipclone_btn.setEnabled((not busy) and has_clips)
+        self._clipclone_btn.setText(t("ai.clipclone_running") if busy else t("ai.clipclone_btn"))
+        self._clipfile_btn.setEnabled(not busy)
+        self._clipfile_drop.setEnabled(not busy)
+        self._test_reconvert_btn.setEnabled((not busy) and self._test_source_wav is not None)
+
+    def _start_clip_conversion(
+        self,
+        src: Path,
+        clip_name: str,
+        *,
+        is_temp_source: bool = False,
+        keep_existing_source: bool = False,
+    ) -> None:
+        if not self._check_ready_for_conversion():
+            if is_temp_source and not keep_existing_source:
+                try:
+                    src.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return
+        selected = self._selected_voice()
+        if selected is None:
+            return
+        mode, voice_path, index_path, voice_label = selected
+
+        self._stop_test_preview()
+        if not keep_existing_source:
+            if (
+                self._test_source_is_temp
+                and self._test_source_wav is not None
+                and self._test_source_wav != src
+            ):
+                try:
+                    self._test_source_wav.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self._test_source_wav = Path(src)
+            self._test_source_is_temp = bool(is_temp_source)
+
+        self._test_clip_name = str(clip_name)
+        self._test_voice_label = str(voice_label or "")
         dst = paths.temp_dir() / f"ai_voice_{uuid.uuid4().hex[:8]}.wav"
-        self._converting_clip_name = str(clip.name)
-        self._clipclone_btn.setEnabled(False)
-        self._clipclone_btn.setText(t("ai.clipclone_running"))
+        self._converting_clip_name = str(clip_name)
+        self._set_convert_busy(True)
         self._set_status("ai.clipclone_running")
         client = self._ensure_client()
         client.convert_clip_async(
-            src,
+            Path(src),
             dst,
             mode,
             Path(voice_path),
@@ -2068,8 +2274,7 @@ class VoiceChangerWidget(QWidget):
     def _on_convert_done(self, ok: bool, detail: str, clip_name: str) -> None:
         if self._shutting_down:
             return
-        self._clipclone_btn.setEnabled(True)
-        self._clipclone_btn.setText(t("ai.clipclone_btn"))
+        self._set_convert_busy(False)
         if not ok:
             self._set_status_raw(detail)
             QMessageBox.warning(
@@ -2077,21 +2282,119 @@ class VoiceChangerWidget(QWidget):
             )
             return
         dst = Path(detail)
-        display_name = t("ai.cloned_name", name=clip_name)
-        exported = False
-        if callable(self._on_clip_cloned) and dst.is_file():
+        if not dst.is_file():
+            return
+        prev_res = self._test_result_wav
+        self._test_result_wav = dst
+        if prev_res is not None and prev_res != dst:
             try:
-                self._on_clip_cloned(dst, display_name)
-                exported = True
-            except Exception as exc:  # noqa: BLE001
-                QMessageBox.warning(self, t("ai.err_clone_title"), str(exc))
-        if exported:
-            self._set_status("ai.clipclone_done", name=display_name)
-            self.status_toast.emit(t("ai.clipclone_done", name=display_name))
-            try:
-                dst.unlink()
+                prev_res.unlink(missing_ok=True)
             except OSError:
                 pass
+        self._test_clip_name = str(clip_name or self._test_clip_name)
+        voice_lbl = self._test_voice_label or self._active_voice_label or "AI"
+        self._test_result_lbl.setText(
+            t("ai.clipclone_ready_label", clip=self._test_clip_name, voice=voice_lbl)
+        )
+        self._test_save_btn.setEnabled(callable(self._on_clip_cloned))
+        self._test_save_btn.setText(t("ai.clipclone_save_btn"))
+        self._test_result_bar.setVisible(True)
+        self._sync_test_preview_buttons()
+        self._set_status("ai.clipclone_preview_ready", name=self._test_clip_name)
+        self.status_toast.emit(t("ai.clipclone_preview_ready", name=self._test_clip_name))
+        # Auto-play converted result so the user hears the voice right away.
+        self._toggle_test_preview("ai")
+
+    def _toggle_test_preview(self, kind: str) -> None:
+        if self._test_preview_kind == kind:
+            self._stop_test_preview()
+            return
+        target = self._test_result_wav if kind == "ai" else self._test_source_wav
+        if target is None or not target.is_file():
+            self.status_toast.emit(t("ai.err_clip_missing"))
+            return
+        play_wav = getattr(self._injector, "play_wav", None)
+        if not callable(play_wav):
+            return
+        self._stop_test_preview()
+        self._test_preview_gen += 1
+        gen = self._test_preview_gen
+        self._test_preview_kind = kind
+        self._sync_test_preview_buttons()
+        try:
+            started = play_wav(
+                target,
+                volume=1.0,
+                send_to_mic=False,
+                monitor_enabled=True,
+                start_sec=0.0,
+                on_done=lambda g=gen: self._test_preview_done.emit(g),
+            )
+            if started is False:
+                self._test_preview_kind = ""
+                self._sync_test_preview_buttons()
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("Test clip preview playback failed: %s", exc)
+            self._test_preview_kind = ""
+            self._sync_test_preview_buttons()
+
+    def _on_test_preview_done(self, gen: int) -> None:
+        if self._shutting_down or gen != self._test_preview_gen:
+            return
+        self._test_preview_kind = ""
+        self._sync_test_preview_buttons()
+
+    def _stop_test_preview(self) -> None:
+        was = bool(self._test_preview_kind)
+        self._test_preview_kind = ""
+        self._test_preview_gen += 1
+        if was and self._injector is not None:
+            stop = getattr(self._injector, "stop", None)
+            if callable(stop):
+                try:
+                    stop()
+                except Exception:
+                    pass
+        self._sync_test_preview_buttons()
+
+    def _sync_test_preview_buttons(self) -> None:
+        ai_playing = self._test_preview_kind == "ai"
+        orig_playing = self._test_preview_kind == "orig"
+        self._test_play_ai_btn.setText(
+            t("common.stop") if ai_playing else t("ai.clipclone_play_ai_btn")
+        )
+        self._test_play_ai_btn.setIcon(
+            _icon("stop" if ai_playing else "play", "#f28c8c" if ai_playing else _GREEN, 12)
+        )
+        self._test_play_orig_btn.setText(
+            t("common.stop") if orig_playing else t("ai.clipclone_play_orig_btn")
+        )
+        self._test_play_orig_btn.setIcon(
+            _icon("stop" if orig_playing else "play", "#f28c8c" if orig_playing else _TEXT, 12)
+        )
+        self._test_play_orig_btn.setEnabled(
+            self._test_source_wav is not None and self._test_source_wav.is_file()
+        )
+        self._test_play_ai_btn.setEnabled(
+            self._test_result_wav is not None and self._test_result_wav.is_file()
+        )
+
+    def _save_test_result_to_soundboard(self) -> None:
+        dst = self._test_result_wav
+        if dst is None or not dst.is_file() or not callable(self._on_clip_cloned):
+            return
+        voice_lbl = self._test_voice_label or self._active_voice_label
+        base = self._test_clip_name or t("ai.cloned_default_name")
+        display_name = f"{base} ({voice_lbl})" if voice_lbl else t("ai.cloned_name", name=base)
+        try:
+            self._on_clip_cloned(dst, display_name)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, t("ai.err_clone_title"), str(exc))
+            return
+        self._test_save_btn.setEnabled(False)
+        self._test_save_btn.setText(t("ai.clipclone_saved_btn"))
+        self._set_status("ai.clipclone_done", name=display_name)
+        self.status_toast.emit(t("ai.clipclone_done", name=display_name))
 
     # ------------------------------------------------------------------
     # tuning handlers
@@ -2249,6 +2552,16 @@ class VoiceChangerWidget(QWidget):
         self._clip_combo.setToolTip(t("ai.clipclone_tooltip"))
         self._clipclone_btn.setText(t("ai.clipclone_btn"))
         self._clipclone_btn.setToolTip(t("ai.clipclone_tooltip"))
+        self._clipfile_drop.set_hint(t("ai.clipclone_drop_hint"))
+        self._clipfile_btn.setText(t("ai.clipclone_pick_btn"))
+        self._clipfile_btn.setToolTip(t("ai.clipclone_pick_tooltip"))
+        self._test_reconvert_btn.setText(t("ai.clipclone_reconvert_btn"))
+        self._test_reconvert_btn.setToolTip(t("ai.clipclone_reconvert_tooltip"))
+        if self._test_save_btn.isEnabled():
+            self._test_save_btn.setText(t("ai.clipclone_save_btn"))
+        else:
+            self._test_save_btn.setText(t("ai.clipclone_saved_btn"))
+        self._sync_test_preview_buttons()
 
         self._advanced_btn.setText(t("ai.advanced"))
         self._f0_lbl.setText(t("ai.f0_label"))
@@ -2281,8 +2594,26 @@ class VoiceChangerWidget(QWidget):
         """Stop live voice, cancel installs, and release the AI worker process."""
         self._shutting_down = True
         self._persist_timer.stop()
+        self._stop_test_preview()
         self._set_live_checked(False)
         self._live_active = False
+
+        decode_w = self._clip_decode_worker
+        if decode_w is not None and decode_w.isRunning():
+            decode_w.wait(2500)
+        self._clip_decode_worker = None
+        for tmp_p, is_tmp in (
+            (self._test_result_wav, True),
+            (self._test_source_wav, self._test_source_is_temp),
+        ):
+            if is_tmp and tmp_p is not None:
+                try:
+                    tmp_p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        self._test_result_wav = None
+        self._test_source_wav = None
+        self._test_source_is_temp = False
 
         install = self._install_worker
         if install is not None and install.isRunning():

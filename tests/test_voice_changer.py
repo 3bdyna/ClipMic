@@ -1210,6 +1210,75 @@ class TestVoiceChangerUiSmoke(unittest.TestCase):
                     dlg.close()
                     app.processEvents()
 
+    def test_clip_tester_preview_bar_and_optional_save(self) -> None:
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        import effects
+        import voice_changer_ui as vcui
+
+        app = QApplication.instance() or QApplication([])
+        played: list[Path] = []
+        saved: list[tuple[Path, str]] = []
+
+        class _FakeInjector:
+            def play_wav(self, wav_path, **kwargs):
+                played.append(Path(wav_path))
+                return True
+
+            def stop(self):
+                return None
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            src_wav = tmp / "orig.wav"
+            res_wav = tmp / "converted.wav"
+            sr = 22050
+            tone = (0.3 * np.sin(2.0 * np.pi * 200.0 * np.arange(sr, dtype=np.float32) / sr)).astype(
+                np.float32
+            )
+            effects.write_wav(src_wav, tone, sr)
+            effects.write_wav(res_wav, tone, sr)
+
+            with (
+                mock.patch.object(vcui.VoiceChangerWidget, "_start_gpu_detection", lambda self: None),
+                mock.patch.object(ai_runtime, "list_rvc_voices", lambda: []),
+                mock.patch.object(ai_runtime, "list_clone_refs", lambda: []),
+            ):
+                w = vcui.VoiceChangerWidget(
+                    injector=_FakeInjector(),
+                    config=dict(hotkeys.DEFAULT_CONFIG),
+                    clips_provider=lambda: [],
+                    on_clip_cloned=lambda p, name: saved.append((Path(p), name)),
+                )
+            try:
+                self.assertTrue(w._test_result_bar.isHidden())
+                w._test_source_wav = src_wav
+                w._test_source_is_temp = False
+                w._test_voice_label = "Amr Diab"
+                w._on_convert_done(True, str(res_wav), "My Clip")
+                self.assertFalse(w._test_result_bar.isHidden())
+                # Auto-played converted result
+                self.assertEqual(played[-1], res_wav)
+                # Not auto-saved to soundboard until user clicks Save
+                self.assertEqual(len(saved), 0)
+                # Can A/B play original
+                w._toggle_test_preview("orig")
+                self.assertEqual(played[-1], src_wav)
+                # Clicking Save adopts into soundboard
+                w._save_test_result_to_soundboard()
+                self.assertEqual(len(saved), 1)
+                self.assertEqual(saved[0][0], res_wav)
+                self.assertIn("Amr Diab", saved[0][1])
+                self.assertFalse(w._test_save_btn.isEnabled())
+            finally:
+                w.shutdown()
+                app.processEvents()
+            # Temp result WAV cleaned up, non-temp original untouched
+            self.assertFalse(res_wav.exists())
+            self.assertTrue(src_wav.exists())
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main(verbosity=2)

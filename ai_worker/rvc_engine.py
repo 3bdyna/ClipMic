@@ -34,8 +34,9 @@ STREAM_SR = 48000
 MODEL_SR = 16000
 _F0_MIN = 50.0
 _F0_MAX = 1100.0
-_WINDOW_S = 4.0
-_WINDOW_OVERLAP_S = 0.5
+_WINDOW_S = 10.0
+_WINDOW_OVERLAP_S = 0.04
+_OFFLINE_PAD_S = 0.50       # Reflect-pad context on both edges for studio offline quality
 _RIGHT_LOOKAHEAD_S = 0.040  # 40 ms right-side context eliminates edge muffling
 _HPF_CUTOFF_HZ = 55.0       # Official RVC 5th-order Butterworth HPF clears mic rumble/plosives
 _CONTENTVEC_HOP_16K = 320   # 20 ms at 16 kHz (ContentVec CNN stride)
@@ -516,12 +517,15 @@ class RvcRealtimeEngine:
         return self.process_chunk_48k_sola(chunk_48k, extra_out_samples=0)
 
     def convert_file(self, src_wav: Path, dst_wav: Path) -> None:
-        """Offline conversion using 4 s windows with a 0.5 s crossfade."""
+        """Studio-quality offline conversion using 10 s windows with 0.5 s edge context."""
         torch = _import_torch()
         with self._lock:
             if not self._ready or self._model is None:
                 raise RuntimeError("No RVC voice loaded")
             audio, sr = _read_wav_mono(Path(src_wav))
+            if audio.size == 0:
+                _write_wav_16bit(Path(dst_wav), np.zeros(0, dtype=np.float32), STREAM_SR)
+                return
             wav16 = resample_audio(audio, sr, MODEL_SR)
             if wav16.size > 32:
                 try:
@@ -532,31 +536,87 @@ class RvcRealtimeEngine:
                     )
                 except Exception:
                     wav16, _ = _sosfilt_cascade(self._hpf_sos, wav16)
+
             win = int(MODEL_SR * _WINDOW_S)
             overlap = int(MODEL_SR * _WINDOW_OVERLAP_S)
+            pad16 = int(MODEL_SR * _OFFLINE_PAD_S)
             hop = max(1, win - overlap)
-            fade = int(overlap * STREAM_SR / MODEL_SR)
+            fade = int(round(overlap * STREAM_SR / float(MODEL_SR)))
 
             out = np.zeros(0, dtype=np.float32)
             start = 0
             while start < wav16.size:
-                segment = wav16[start:start + win]
-                if segment.size < 1600:
+                end = min(wav16.size, start + win)
+                seg_len = end - start
+                if seg_len <= 0:
                     break
+                # Pull real neighboring context when available; reflect-pad at clip ends.
+                ctx_l = max(0, start - pad16)
+                ctx_r = min(wav16.size, end + pad16)
+                left_pad = pad16 - (start - ctx_l)
+                right_pad = pad16 - (ctx_r - end)
+                seg = wav16[ctx_l:ctx_r]
+                if left_pad > 0 or right_pad > 0:
+                    mode = "reflect" if seg.size > max(left_pad, right_pad) else "constant"
+                    seg = np.pad(seg, (left_pad, right_pad), mode=mode).astype(np.float32, copy=False)
+                # Align to ContentVec 20 ms stride so output centers cleanly.
+                rem = seg.size % _CONTENTVEC_HOP_16K
+                if rem:
+                    seg = np.pad(seg, (0, _CONTENTVEC_HOP_16K - rem)).astype(np.float32, copy=False)
+
                 with torch.inference_mode():
-                    piece = self._infer_window(segment)
-                piece = resample_audio(piece, self._tgt_sr, STREAM_SR)
+                    raw_piece = self._infer_window(seg)
+                full_piece = resample_audio(raw_piece, self._tgt_sr, STREAM_SR)
+                # Account for ContentVec's centered ~10 ms trim on each side.
+                pad_out = max(0, int(round((_OFFLINE_PAD_S - 0.010) * STREAM_SR)))
+                want_out = max(1, int(round(seg_len * STREAM_SR / float(MODEL_SR))))
+                if pad_out + want_out <= full_piece.size:
+                    piece = full_piece[pad_out : pad_out + want_out]
+                else:
+                    piece = full_piece[min(pad_out, max(0, full_piece.size - 1)) :]
+                    if piece.size < want_out:
+                        piece = np.pad(piece, (0, want_out - piece.size))
+                    else:
+                        piece = piece[:want_out]
+
                 if out.size == 0:
                     out = piece.copy()
                 else:
                     n = int(min(fade, out.size, piece.size))
                     if n > 0:
-                        ramp = np.linspace(0.0, 1.0, n, dtype=np.float32)
+                        t_r = np.linspace(0.0, 1.0, n, dtype=np.float32)
+                        ramp = 0.5 - 0.5 * np.cos(np.pi * t_r)
                         out[-n:] = out[-n:] * (1.0 - ramp) + piece[:n] * ramp
                     out = np.concatenate([out, piece[n:]])
-                if segment.size < win:
+                if end >= wav16.size:
                     break
                 start += hop
+
+            # Gentle per-frame RMS envelope matching (rms_mix_rate=0.25) so pauses stay
+            # quiet without vocoder hum while preserving natural loudness dynamics.
+            if out.size > 0 and wav16.size > 0:
+                ref48 = resample_audio(wav16, MODEL_SR, STREAM_SR)
+                if ref48.size < out.size:
+                    ref48 = np.pad(ref48, (0, out.size - ref48.size))
+                else:
+                    ref48 = ref48[: out.size]
+                frame_n = 960  # 20 ms @ 48 kHz
+                n_frames = max(1, (out.size + frame_n - 1) // frame_n)
+                pad_n = n_frames * frame_n - out.size
+                r_pad = np.pad(ref48, (0, pad_n)) if pad_n else ref48
+                o_pad = np.pad(out, (0, pad_n)) if pad_n else out
+                in_rms = np.sqrt(np.mean(r_pad.reshape(n_frames, frame_n).astype(np.float64) ** 2, axis=1))
+                out_rms = np.sqrt(np.mean(o_pad.reshape(n_frames, frame_n).astype(np.float64) ** 2, axis=1))
+                # Soft-gate pure silence (<-52 dB) and match speech RMS smoothly.
+                silence_gate = np.clip((in_rms - 0.0015) / 0.0035, 0.0, 1.0)
+                ratio = np.where(out_rms > 1e-4, np.clip((in_rms * 2.0 + 1e-4) / (out_rms + 1e-4), 0.15, 1.5), 1.0)
+                gains = (np.power(ratio, 0.25) * silence_gate).astype(np.float32)
+                # Interpolate per-frame gains smoothly across samples to avoid stepping.
+                centers = (np.arange(n_frames, dtype=np.float64) + 0.5) * frame_n
+                sample_gains = np.interp(
+                    np.arange(out.size, dtype=np.float64), centers, gains.astype(np.float64)
+                ).astype(np.float32)
+                out = out * sample_gains
 
         out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
         _write_wav_16bit(Path(dst_wav), soft_limit(out, 0.98), STREAM_SR)
